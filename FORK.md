@@ -31,6 +31,18 @@ next time. With `--push`, it pushes both `main` and the fork branch to `origin`.
 To keep merges painless, fork-only files live in their own paths (`FORK.md`, `scripts/fork/`).
 Changes to upstream code stay behind team settings, so they can also be offered upstream as PRs.
 
+## Database migrations
+
+Fork-only migrations use their own range starting at `900001_` (in `crates/aionui-db/migrations/`),
+never upstream's next sequential number. Upstream keeps adding `045_`, `046_`, … and sqlx applies
+any unapplied migration regardless of order, so both sets coexist after a merge without renaming.
+`crates/aionui-db/tests/fork_migration_range.rs` checks this. Add the next fork migration as
+`900003_…`.
+
+A database opened by this build can't be opened by stock `aioncore` afterwards (it reports
+"database newer than app"). Back up `%APPDATA%\AionUi\aionui\aionui-backend.db` before the first
+run of a build that adds fork migrations.
+
 ## GitHub Actions
 
 Actions are turned off on this fork. Otherwise upstream's `release-please` and release workflows
