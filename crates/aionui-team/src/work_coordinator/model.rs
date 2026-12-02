@@ -176,6 +176,10 @@ pub(crate) struct WorkBatch {
     /// unread for the normal recovery path.
     pub(crate) observed_message_ids: Vec<String>,
     pub(crate) highest_priority: WorkPriority,
+    /// WorkSource of the head intent that triggered this batch (for turn usage telemetry).
+    pub(crate) primary_work_source: WorkSource,
+    /// Distinct WorkSources merged into this batch in FIFO order.
+    pub(crate) work_sources: Vec<WorkSource>,
     pub(crate) team_run_ids: Vec<String>,
     pub(crate) operation_id: u64,
     /// True when this batch is a single recognized user slash command
@@ -206,6 +210,8 @@ pub(crate) enum CommitResult {
 pub(crate) struct BatchFailureResult {
     pub(crate) commit_result: CommitResult,
     pub(crate) exhausted_message_ids: Vec<String>,
+    /// Highest failure attempt count among the batch's messages (1..=MAX_MESSAGE_DELIVERY_FAILURES).
+    pub(crate) retry_attempt: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

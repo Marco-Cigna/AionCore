@@ -42,6 +42,17 @@ impl TeammateManager {
         self.mark_idle(slot_id, None).await
     }
 
+    /// Finalizes an agent turn with explicit knowledge of whether any teammate
+    /// still has queued work in the coordinator.
+    pub async fn finalize_turn_with_queue_state(
+        &self,
+        slot_id: &str,
+        any_teammate_has_queued_work: bool,
+    ) -> Result<Option<String>, TeamError> {
+        self.mark_idle_with_queue_state(slot_id, None, any_teammate_has_queued_work)
+            .await
+    }
+
     pub async fn request_shutdown_agent(
         &self,
         from_slot_id: &str,

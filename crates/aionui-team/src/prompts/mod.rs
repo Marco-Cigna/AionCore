@@ -110,13 +110,35 @@ pub fn build_teammate_prompt_for_transport(
     })
 }
 
+pub use wake_summary::{WakeTaskBoardSnapshot, WakeTaskRowSnapshot};
+
 pub fn build_wake_payload(
     agent: &TeamAgent,
     tasks: &[TeamTask],
     unread_messages: &[MailboxMessage],
     current_slot_ids: &HashSet<String>,
 ) -> String {
+    build_wake_payload_with_diff(agent, tasks, unread_messages, current_slot_ids, None, false).0
+}
+
+/// Builds a wake payload with a stable member identity prefix first (for better
+/// prompt-cache hits), followed by unread messages and either the full task
+/// board summary (first wake / diff disabled) or a diff since the previous wake.
+pub fn build_wake_payload_with_diff(
+    agent: &TeamAgent,
+    tasks: &[TeamTask],
+    unread_messages: &[MailboxMessage],
+    current_slot_ids: &HashSet<String>,
+    previous_snapshot: Option<&WakeTaskBoardSnapshot>,
+    wake_diff_enabled: bool,
+) -> (String, WakeTaskBoardSnapshot) {
     let mut payload = String::with_capacity(2048);
+
+    // Stable prefix first so cached prompt prefixes stay valid across wakes.
+    payload.push_str(&format!(
+        "You are **{}** (role: {}). Proceed with your work.\n\n",
+        agent.name, agent.role,
+    ));
 
     if !unread_messages.is_empty() {
         payload.push_str("## New Messages\n\n");
@@ -139,14 +161,16 @@ pub fn build_wake_payload(
         payload.push_str("## New Messages\n\nNo new messages.\n\n");
     }
 
-    payload.push_str(&wake_summary::render_task_board_summary(agent, tasks, current_slot_ids));
+    let (board_section, next_snapshot) = wake_summary::render_task_board_summary_or_diff(
+        agent,
+        tasks,
+        current_slot_ids,
+        previous_snapshot,
+        wake_diff_enabled,
+    );
+    payload.push_str(&board_section);
 
-    payload.push_str(&format!(
-        "You are **{}** (role: {}). Proceed with your work.\n",
-        agent.name, agent.role,
-    ));
-
-    payload
+    (payload, next_snapshot)
 }
 
 #[cfg(test)]

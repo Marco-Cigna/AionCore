@@ -1,6 +1,8 @@
 use std::fmt;
 
-use aionui_api_types::{TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamResponse};
+use aionui_api_types::{
+    TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamEfficiencySettings, TeamResponse,
+};
 use aionui_common::TimestampMs;
 use serde::{Deserialize, Serialize};
 
@@ -163,6 +165,8 @@ pub struct Team {
     pub lead_agent_id: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+    #[serde(default)]
+    pub efficiency_settings: TeamEfficiencySettings,
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +290,20 @@ use aionui_db::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
 impl Team {
     pub fn from_row(row: &TeamRow) -> Result<Self, serde_json::Error> {
         let agents: Vec<TeamAgent> = serde_json::from_str(&row.agents)?;
+        let efficiency_settings = match row.efficiency_settings.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<TeamEfficiencySettings>(raw) {
+                Ok(parsed) => parsed.normalized(),
+                Err(error) => {
+                    tracing::warn!(
+                        team_id = %row.id,
+                        %error,
+                        "malformed team efficiency_settings JSON; falling back to defaults"
+                    );
+                    TeamEfficiencySettings::default()
+                }
+            },
+            _ => TeamEfficiencySettings::default(),
+        };
         Ok(Self {
             id: row.id.clone(),
             name: row.name.clone(),
@@ -294,6 +312,7 @@ impl Team {
             lead_agent_id: row.lead_agent_id.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
+            efficiency_settings,
         })
     }
 
@@ -306,6 +325,7 @@ impl Team {
             leader_assistant_id: self.lead_agent_id.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
+            efficiency_settings: Some(self.efficiency_settings.clone()),
         }
     }
 }
@@ -656,6 +676,7 @@ mod tests {
             updated_at: 2000,
             project_id: None,
             folder_id: None,
+            efficiency_settings: None,
         };
         let team = Team::from_row(&row).unwrap();
         assert_eq!(team.id, "t1");
@@ -685,6 +706,7 @@ mod tests {
             lead_agent_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
+            efficiency_settings: TeamEfficiencySettings::default(),
         };
         let resp = team.to_response();
         assert_eq!(resp.id, "t1");
@@ -712,6 +734,7 @@ mod tests {
             updated_at: 0,
             project_id: None,
             folder_id: None,
+            efficiency_settings: None,
         };
         assert!(Team::from_row(&row).is_err());
     }

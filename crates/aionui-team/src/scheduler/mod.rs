@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use aionui_api_types::TeamEfficiencySettings;
 use aionui_realtime::EventBroadcaster;
 use dashmap::{DashMap, DashSet};
 use tokio::sync::Mutex;
@@ -106,6 +108,10 @@ pub(crate) struct AgentSlot {
     pub(crate) status: TeammateStatus,
     /// True until the first wake completes — used to inject role prompt on cold start.
     pub(crate) needs_role_prompt: bool,
+    /// True when this slot sent a message to the team Lead during its current turn.
+    pub(crate) messaged_lead_this_turn: bool,
+    /// True when this slot created or updated a task during its current turn.
+    pub(crate) updated_task_this_turn: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +130,10 @@ pub struct TeammateManager {
     // and double-write the IdleNotification (aionui-audit 4.3, 8 #3).
     pub(crate) finalized_turns: Arc<DashMap<String, Instant>>,
     pub(crate) wake_timeouts: Arc<DashMap<String, tokio::task::JoinHandle<()>>>,
+    pub(crate) efficiency_settings: Arc<RwLock<TeamEfficiencySettings>>,
+    /// Tracks whether the Lead has already been woken for the current "all teammates
+    /// settled" wave. Reset whenever any non-lead teammate starts working again.
+    pub(crate) settled_wave_notified: AtomicBool,
 }
 
 impl TeammateManager {
@@ -135,6 +145,26 @@ impl TeammateManager {
         task_board: Arc<TaskBoard>,
         broadcaster: Arc<dyn EventBroadcaster>,
     ) -> Self {
+        Self::new_with_efficiency_settings(
+            team_id,
+            user_id,
+            agents,
+            mailbox,
+            task_board,
+            broadcaster,
+            TeamEfficiencySettings::default(),
+        )
+    }
+
+    pub fn new_with_efficiency_settings(
+        team_id: String,
+        user_id: String,
+        agents: &[TeamAgent],
+        mailbox: Arc<Mailbox>,
+        task_board: Arc<TaskBoard>,
+        broadcaster: Arc<dyn EventBroadcaster>,
+        efficiency_settings: TeamEfficiencySettings,
+    ) -> Self {
         let mut slots = HashMap::new();
         for agent in agents {
             let mut a = agent.clone();
@@ -145,6 +175,8 @@ impl TeammateManager {
                     agent: a,
                     status: TeammateStatus::Idle,
                     needs_role_prompt: true,
+                    messaged_lead_this_turn: false,
+                    updated_task_this_turn: false,
                 },
             );
         }
@@ -158,7 +190,28 @@ impl TeammateManager {
             active_wakes: DashSet::new(),
             finalized_turns: Arc::new(DashMap::new()),
             wake_timeouts: Arc::new(DashMap::new()),
+            efficiency_settings: Arc::new(RwLock::new(efficiency_settings.normalized())),
+            settled_wave_notified: AtomicBool::new(false),
         }
+    }
+
+    pub fn efficiency_settings(&self) -> TeamEfficiencySettings {
+        self.efficiency_settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_efficiency_settings(&self, settings: TeamEfficiencySettings) {
+        let mut guard = self
+            .efficiency_settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = settings.normalized();
+    }
+
+    pub(crate) fn reset_settled_wave(&self) {
+        self.settled_wave_notified.store(false, Ordering::SeqCst);
     }
 
     pub async fn get_agent(&self, slot_id: &str) -> Result<TeamAgent, TeamError> {

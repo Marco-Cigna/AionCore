@@ -832,7 +832,18 @@ fn classify_provider_text(lower: &str) -> Option<ClassifiedError> {
             Some(AgentErrorResolutionTarget::ProviderSettings),
         ));
     }
-    if contains_any(lower, &["429", "rate limit", "rate_limit", "quota"]) {
+    if contains_any(
+        lower,
+        &[
+            "429",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "usage limit",
+            "usage_limit",
+            "purchase more credits",
+        ],
+    ) {
         return Some(provider_error(
             "The model provider rate limited the request",
             AgentErrorCode::UserLlmProviderRateLimited,
@@ -1830,6 +1841,12 @@ mod tests {
         );
         assert_classification(
             "Aionrs agent error: Provider error: Rate limited, retry after 5000ms",
+            AgentErrorCode::UserLlmProviderRateLimited,
+            AgentErrorOwnership::UserLlmProvider,
+            AgentErrorResolutionKind::Retry,
+        );
+        assert_classification(
+            "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 2nd, 2026 5:10 AM.",
             AgentErrorCode::UserLlmProviderRateLimited,
             AgentErrorOwnership::UserLlmProvider,
             AgentErrorResolutionKind::Retry,

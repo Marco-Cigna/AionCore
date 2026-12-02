@@ -93,6 +93,8 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -158,6 +160,8 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -222,6 +226,8 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -284,6 +290,8 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -322,6 +330,8 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             turn_id: "turn-late-start".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -762,6 +772,11 @@ async fn setup_session_with_turn_recorder_inner(
         lead_agent_id: Some("lead-1".into()),
         created_at: 1000,
         updated_at: 1000,
+        efficiency_settings: aionui_api_types::TeamEfficiencySettings {
+            background_batch_window_ms: 0,
+            delivery_retry_backoff_ms: 0,
+            ..Default::default()
+        },
     };
 
     let session = TeamSession::start(
@@ -820,6 +835,11 @@ async fn setup_session_with_runtime_ports(
         lead_agent_id: Some("lead-1".into()),
         created_at: 1000,
         updated_at: 1000,
+        efficiency_settings: aionui_api_types::TeamEfficiencySettings {
+            background_batch_window_ms: 0,
+            delivery_retry_backoff_ms: 0,
+            ..Default::default()
+        },
     };
 
     let session = TeamSession::start(

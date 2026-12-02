@@ -14,10 +14,10 @@ use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
 use aionui_team::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
-    TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
-    TeamConversationLookupPort, TeamConversationModelFacts, TeamConversationProvisioningPort, TeamError,
-    TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    AgentTurnStarted, AgentTurnStatus, AgentTurnUsage, NativeSlashCommandPort, SlashCatalogSource,
+    SlashCommandRecognition, TeamConversationBindingLookup, TeamConversationCreateRequest,
+    TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
+    TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -93,6 +93,12 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         });
 
         let conversation_id = request.conversation_id.clone();
+        let before_usage = self
+            .conversation_service
+            .get_usage(&request.user_id, &conversation_id)
+            .await
+            .ok()
+            .flatten();
         let outcome = loop {
             match self
                 .conversation_service
@@ -132,6 +138,32 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
             }
         };
 
+        let mut after_usage = self
+            .conversation_service
+            .get_usage(&request.user_id, &conversation_id)
+            .await
+            .ok()
+            .flatten();
+        // Claude direct CLI emits its `UsageDelta` a few ms AFTER `TurnResult`
+        // (`Finish`). Wait briefly when the turn completed so the fresh turn's
+        // usage snapshot lands before we record per-turn metrics.
+        if outcome.status == ConversationAgentTurnStatus::Completed && after_usage == before_usage {
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                let latest = self
+                    .conversation_service
+                    .get_usage(&request.user_id, &conversation_id)
+                    .await
+                    .ok()
+                    .flatten();
+                if latest != before_usage {
+                    after_usage = latest;
+                    break;
+                }
+            }
+        }
+        let usage = extract_turn_usage(before_usage.as_ref(), after_usage.as_ref());
+
         Ok(AgentTurnOutcome {
             conversation_id: outcome.conversation_id,
             turn_id: outcome.turn_id,
@@ -140,6 +172,8 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 ConversationAgentTurnStatus::Failed => AgentTurnStatus::Failed,
             },
             runtime: Some(outcome.runtime),
+            error_message: outcome.error_message,
+            usage,
         })
     }
 }
@@ -761,6 +795,57 @@ fn map_conversation_turn_error(error: ConversationError) -> AgentTurnExecutionEr
     }
 }
 
+/// Extracts per-turn usage metrics from before/after `GET /usage` JSON snapshots.
+///
+/// Returns `None` when the snapshot did not change (so missing reports remain
+/// "unknown" rather than double-counting the previous turn).
+fn extract_turn_usage(before: Option<&serde_json::Value>, after: Option<&serde_json::Value>) -> Option<AgentTurnUsage> {
+    let after = after?;
+    if before == Some(after) {
+        return None;
+    }
+    let meta = after.get("_meta");
+    let read_u64 = |key: &str| {
+        meta.and_then(|m| m.get(key))
+            .or_else(|| after.get(key))
+            .and_then(serde_json::Value::as_u64)
+    };
+    let context_size = after.get("used").and_then(serde_json::Value::as_u64).filter(|&v| v > 0);
+    let context_window = after.get("size").and_then(serde_json::Value::as_u64).filter(|&v| v > 0);
+    let after_cost = after
+        .get("cost")
+        .and_then(|c| c.get("amount"))
+        .and_then(serde_json::Value::as_f64);
+    let before_cost = before
+        .and_then(|b| b.get("cost"))
+        .and_then(|c| c.get("amount"))
+        .and_then(serde_json::Value::as_f64);
+    let cost_usd = match (before_cost, after_cost) {
+        (Some(prev), Some(curr)) if curr >= prev => Some(curr - prev),
+        (_, Some(curr)) => Some(curr),
+        _ => None,
+    };
+
+    let usage = AgentTurnUsage {
+        input_tokens: read_u64("input_tokens"),
+        output_tokens: read_u64("output_tokens"),
+        cache_read_tokens: read_u64("cached_read_tokens"),
+        cache_write_tokens: read_u64("cached_write_tokens"),
+        thought_tokens: read_u64("thought_tokens"),
+        context_size,
+        context_window,
+        cost_usd,
+    };
+    let has_any = usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
+        || usage.cache_read_tokens.is_some()
+        || usage.cache_write_tokens.is_some()
+        || usage.thought_tokens.is_some()
+        || usage.context_size.is_some()
+        || usage.cost_usd.is_some();
+    has_any.then_some(usage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,5 +920,44 @@ mod tests {
                 conversation_id: ref id
             } if id == "conv-1"
         ));
+    }
+
+    #[test]
+    fn extract_turn_usage_returns_none_when_unchanged_and_computes_cost_delta() {
+        let before = serde_json::json!({
+            "used": 10000,
+            "size": 200000,
+            "cost": { "amount": 0.05, "currency": "USD" },
+            "_meta": {
+                "input_tokens": 500,
+                "output_tokens": 100,
+                "cached_read_tokens": 9000,
+                "cached_write_tokens": 400,
+                "thought_tokens": 0
+            }
+        });
+        assert_eq!(extract_turn_usage(Some(&before), Some(&before)), None);
+
+        let after = serde_json::json!({
+            "used": 14500,
+            "size": 200000,
+            "cost": { "amount": 0.08, "currency": "USD" },
+            "_meta": {
+                "input_tokens": 800,
+                "output_tokens": 250,
+                "cached_read_tokens": 12000,
+                "cached_write_tokens": 1450,
+                "thought_tokens": 50
+            }
+        });
+        let parsed = extract_turn_usage(Some(&before), Some(&after)).expect("usage parsed");
+        assert_eq!(parsed.input_tokens, Some(800));
+        assert_eq!(parsed.output_tokens, Some(250));
+        assert_eq!(parsed.cache_read_tokens, Some(12000));
+        assert_eq!(parsed.cache_write_tokens, Some(1450));
+        assert_eq!(parsed.thought_tokens, Some(50));
+        assert_eq!(parsed.context_size, Some(14500));
+        assert_eq!(parsed.context_window, Some(200000));
+        assert!((parsed.cost_usd.unwrap() - 0.03).abs() < 1e-9);
     }
 }

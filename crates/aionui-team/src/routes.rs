@@ -14,8 +14,9 @@ use aionui_api_types::{
     GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
     SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
     SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    TeamContextResetResponse, TeamEfficiencySettings, TeamInterruptAgentResponse, TeamListResponse,
+    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    TeamUsageSummaryResponse, UpdateTeamEfficiencySettingsRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -184,6 +185,11 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/mailbox", get(list_mailbox))
         .route("/api/teams/{id}/tasks", get(list_tasks))
         .route("/api/teams/{id}/activity", get(list_activity))
+        .route("/api/teams/{id}/usage", get(get_team_usage))
+        .route(
+            "/api/teams/{id}/efficiency-settings",
+            get(get_efficiency_settings).patch(update_efficiency_settings),
+        )
         .route("/api/teams/{id}/name", axum::routing::patch(rename_team))
         .route("/api/teams/{id}/agents", post(add_agent))
         .route("/api/teams/{id}/agents/{slot_id}", axum::routing::delete(remove_agent))
@@ -659,6 +665,54 @@ async fn stop_session(
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     state.service.stop_session(&user.id, &id).await?;
     Ok(Json(ApiResponse::success()))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct TeamUsageQueryParams {
+    slot_id: Option<String>,
+    task_id: Option<String>,
+    since_ms: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn get_team_usage(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Query(query): Query<TeamUsageQueryParams>,
+) -> Result<Json<ApiResponse<TeamUsageSummaryResponse>>, ApiError> {
+    let summary = state
+        .service
+        .get_team_usage(
+            &user.id,
+            &id,
+            query.slot_id,
+            query.task_id,
+            query.since_ms,
+            query.limit.unwrap_or(100),
+        )
+        .await?;
+    Ok(Json(ApiResponse::ok(summary)))
+}
+
+async fn get_efficiency_settings(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamEfficiencySettings>>, ApiError> {
+    let settings = state.service.get_efficiency_settings(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(settings)))
+}
+
+async fn update_efficiency_settings(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateTeamEfficiencySettingsRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamEfficiencySettings>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let settings = state.service.update_efficiency_settings(&user.id, &id, req).await?;
+    Ok(Json(ApiResponse::ok(settings)))
 }
 
 #[cfg(test)]

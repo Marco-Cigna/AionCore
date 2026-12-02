@@ -90,6 +90,7 @@ async fn insert_team(services: &aionui_app::AppServices, user_id: &str, team_id:
         updated_at: now_ms(),
         project_id: None,
         folder_id: None,
+        efficiency_settings: None,
     })
     .await
     .unwrap();

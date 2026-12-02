@@ -26,6 +26,7 @@ pub mod team_run;
 pub(crate) mod test_utils;
 pub mod tool_executor;
 pub mod types;
+pub mod usage;
 pub mod visibility;
 mod work_coordinator;
 mod work_source;
@@ -42,10 +43,10 @@ pub use message_projection::{
 };
 pub use ports::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnSource, AgentTurnStarted, AgentTurnStartedCallback, AgentTurnStatus, NativeSlashCommandPort,
-    NoopNativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition, TeamAssistantCatalogEntry,
-    TeamAssistantCatalogPort, TeamConversationBindingLookup, TeamConversationLookupPort, TeamToolCapabilityPort,
-    UnknownTeamToolCapabilityPort,
+    AgentTurnSource, AgentTurnStarted, AgentTurnStartedCallback, AgentTurnStatus, AgentTurnUsage,
+    NativeSlashCommandPort, NoopNativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
+    TeamAssistantCatalogEntry, TeamAssistantCatalogPort, TeamConversationBindingLookup, TeamConversationLookupPort,
+    TeamToolCapabilityPort, UnknownTeamToolCapabilityPort,
 };
 
 pub use prompt_dump::TeamPromptDumpConfig;

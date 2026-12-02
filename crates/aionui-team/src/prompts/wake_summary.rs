@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::types::{TaskStatus, TeamAgent, TeamTask, TeammateRole};
 
@@ -9,22 +9,87 @@ pub(super) const MAX_TEAMMATE_RECENT_COMPLETED_ROWS: usize = 3;
 pub(super) const MAX_SUBJECT_CHARS: usize = 120;
 pub(super) const MAX_BLOCKED_BY_IDS: usize = 5;
 
+/// Snapshot of a single rendered task row used to compute wake-to-wake diffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeTaskRowSnapshot {
+    pub id: String,
+    pub short_id: String,
+    pub subject: String,
+    pub status: TaskStatus,
+    pub owner: String,
+    pub blocked_by: String,
+}
+
+/// Snapshot of a member's last rendered task-board view (Phase 1.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakeTaskBoardSnapshot {
+    pub rows: BTreeMap<String, WakeTaskRowSnapshot>,
+    pub total_tasks: usize,
+    pub total_active: usize,
+    pub total_completed: usize,
+    pub total_deleted: usize,
+}
+
+#[cfg(test)]
 pub(super) fn render_task_board_summary(
     agent: &TeamAgent,
     tasks: &[TeamTask],
     current_slot_ids: &HashSet<String>,
 ) -> String {
+    render_task_board_summary_or_diff(agent, tasks, current_slot_ids, None, false).0
+}
+
+/// Renders either the full task-board summary (first wake or when `wake_diff_enabled == false`)
+/// or a compact diff against `previous_snapshot` (Phase 1.5).
+pub(super) fn render_task_board_summary_or_diff(
+    agent: &TeamAgent,
+    tasks: &[TeamTask],
+    current_slot_ids: &HashSet<String>,
+    previous_snapshot: Option<&WakeTaskBoardSnapshot>,
+    wake_diff_enabled: bool,
+) -> (String, WakeTaskBoardSnapshot) {
+    let visible_tasks = filter_summary_input(tasks, current_slot_ids);
+    let selection = select_summary_tasks(agent, &visible_tasks);
+    let selected = selection.tasks;
+    let total_active = tasks.iter().filter(|task| is_active(task.status)).count();
+    let total_completed = tasks.iter().filter(|task| task.status == TaskStatus::Completed).count();
+    let total_deleted = tasks.iter().filter(|task| task.status == TaskStatus::Deleted).count();
+
+    let mut rows = BTreeMap::new();
+    for task in &selected {
+        rows.insert(
+            task.id.clone(),
+            WakeTaskRowSnapshot {
+                id: task.id.clone(),
+                short_id: short_task_id(&task.id),
+                subject: truncate_subject(&task.subject),
+                status: task.status,
+                owner: render_owner(task, current_slot_ids),
+                blocked_by: render_blocked_by(&task.blocked_by),
+            },
+        );
+    }
+
+    let next_snapshot = WakeTaskBoardSnapshot {
+        rows,
+        total_tasks: tasks.len(),
+        total_active,
+        total_completed,
+        total_deleted,
+    };
+
+    if wake_diff_enabled && let Some(prev) = previous_snapshot {
+        return (render_task_board_diff(prev, &next_snapshot), next_snapshot);
+    }
+
     let mut output = String::with_capacity(1024);
     output.push_str("## Current Task Board Summary\n\n");
 
     if tasks.is_empty() {
         output.push_str("No tasks on the board.\n\n");
-        return output;
+        return (output, next_snapshot);
     }
 
-    let visible_tasks = filter_summary_input(tasks, current_slot_ids);
-    let selection = select_summary_tasks(agent, &visible_tasks);
-    let selected = selection.tasks;
     let displayed_ids: HashSet<&str> = selected.iter().map(|task| task.id.as_str()).collect();
     let hidden_active = tasks
         .iter()
@@ -35,8 +100,6 @@ pub(super) fn render_task_board_summary(
         .iter()
         .filter(|task| task.status == TaskStatus::Completed)
         .count();
-    let total_completed = tasks.iter().filter(|task| task.status == TaskStatus::Completed).count();
-    let total_deleted = tasks.iter().filter(|task| task.status == TaskStatus::Deleted).count();
     let hidden_completed = total_completed.saturating_sub(displayed_completed);
     let hidden_deleted = total_deleted;
 
@@ -61,6 +124,53 @@ pub(super) fn render_task_board_summary(
         ));
     }
     output.push('\n');
+    (output, next_snapshot)
+}
+
+fn render_task_board_diff(prev: &WakeTaskBoardSnapshot, next: &WakeTaskBoardSnapshot) -> String {
+    let mut changes: Vec<(&'static str, &WakeTaskRowSnapshot)> = Vec::new();
+    for (id, row) in &next.rows {
+        match prev.rows.get(id) {
+            None => changes.push(("added", row)),
+            Some(old) if old != row => changes.push(("updated", row)),
+            Some(_) => {}
+        }
+    }
+    for (id, old) in &prev.rows {
+        if !next.rows.contains_key(id) {
+            changes.push(("removed", old));
+        }
+    }
+
+    let mut output = String::with_capacity(512);
+    output.push_str("## Task Board Changes Since Last Wake\n\n");
+    if changes.is_empty()
+        && prev.total_active == next.total_active
+        && prev.total_completed == next.total_completed
+        && prev.total_deleted == next.total_deleted
+    {
+        output.push_str(&format!(
+            "No task board changes since your last wake (active={}, completed={}).\n\n",
+            next.total_active, next.total_completed
+        ));
+        return output;
+    }
+
+    output.push_str(&format!(
+        "Board counts: active={}, completed={}, deleted={}.\n\n",
+        next.total_active, next.total_completed, next.total_deleted
+    ));
+    if !changes.is_empty() {
+        output.push_str("| Change | ID | Subject | Status | Owner | Blocked By |\n");
+        output.push_str("|---|---|---|---|---|---|\n");
+        for (change, row) in changes {
+            output.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                change, row.short_id, row.subject, row.status, row.owner, row.blocked_by,
+            ));
+        }
+        output.push('\n');
+    }
     output
 }
 
@@ -976,5 +1086,56 @@ mod tests {
         assert!(!payload.contains("Removed completed"));
         assert!(!payload.contains("Removed deleted"));
         assert!(payload.contains("Hidden: active=0, completed=1, deleted=1."));
+    }
+
+    #[test]
+    fn wake_diff_emits_no_changes_then_only_changed_rows() {
+        let lead = agent("lead-1");
+        let r = roster(&["lead-1", "worker-1"]);
+        let t1 = task(
+            "t1111111-aaaa",
+            "Build core",
+            TaskStatus::InProgress,
+            Some("worker-1"),
+            1,
+            10,
+        );
+        let t2 = task(
+            "t2222222-bbbb",
+            "Write tests",
+            TaskStatus::Pending,
+            Some("worker-1"),
+            2,
+            20,
+        );
+
+        // First wake: full summary.
+        let (first, snap1) = render_task_board_summary_or_diff(&lead, &[t1.clone(), t2.clone()], &r, None, true);
+        assert!(first.contains("## Current Task Board Summary"));
+        assert!(first.contains("Build core"));
+        assert!(first.contains("Write tests"));
+
+        // Second wake with no board changes: compact 1-line notice.
+        let (unchanged, snap2) =
+            render_task_board_summary_or_diff(&lead, &[t1.clone(), t2.clone()], &r, Some(&snap1), true);
+        assert!(unchanged.contains("## Task Board Changes Since Last Wake"));
+        assert!(unchanged.contains("No task board changes since your last wake"));
+        assert!(!unchanged.contains("Build core"));
+        assert!(!unchanged.contains("Write tests"));
+
+        // Third wake: t1 completed, t3 added, t2 untouched.
+        let mut t1_done = t1.clone();
+        t1_done.status = TaskStatus::Completed;
+        t1_done.updated_at = 30;
+        let t3 = task("t3333333-cccc", "Review PR", TaskStatus::Pending, None, 3, 30);
+
+        let (diff, _snap3) = render_task_board_summary_or_diff(&lead, &[t1_done, t2, t3], &r, Some(&snap2), true);
+        assert!(diff.contains("## Task Board Changes Since Last Wake"));
+        assert!(diff.contains("| updated | t1111111… | Build core | completed |"));
+        assert!(diff.contains("| added | t3333333… | Review PR | pending |"));
+        assert!(
+            !diff.contains("Write tests"),
+            "unchanged row must not be repeated in diff"
+        );
     }
 }

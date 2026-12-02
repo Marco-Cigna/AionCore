@@ -22,6 +22,37 @@ pub struct TeamRow {
     pub project_id: Option<String>,
     /// Workspace folder binding; NULL until bound/backfilled.
     pub folder_id: Option<String>,
+    /// JSON-serialized `TeamEfficiencySettings`; NULL means runtime defaults.
+    pub efficiency_settings: Option<String>,
+}
+
+/// Row mapping for the `team_turn_usage` table.
+///
+/// Records per-turn usage, context size, work source, and optional task ID for
+/// a team member. Nullable token/context fields stay `None` when a backend does
+/// not report them.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TeamTurnUsageRow {
+    pub id: String,
+    pub team_id: String,
+    pub slot_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub task_id: Option<String>,
+    pub work_source: String,
+    pub backend: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub thought_tokens: Option<i64>,
+    pub context_size: Option<i64>,
+    pub context_window: Option<i64>,
+    pub cost_usd: Option<f64>,
+    pub started_at: TimestampMs,
+    pub finished_at: TimestampMs,
 }
 
 /// Row mapping for the `mailbox` table.
@@ -88,6 +119,7 @@ mod tests {
             updated_at: 0,
             project_id: None,
             folder_id: None,
+            efficiency_settings: None,
         };
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&row.agents).expect("agents should be valid JSON");
         assert!(parsed.is_empty());

@@ -35,6 +35,9 @@ pub(super) struct SlotState {
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
+    /// True once a `DeliveryFailureNotification` has been sent for this slot
+    /// since its last successful turn (or explicit runtime restart).
+    delivery_failure_notified: bool,
     applied_mcp_fingerprint: Option<String>,
     pending_mcp_fingerprint: Option<String>,
     mcp_refresh_in_progress: bool,
@@ -54,6 +57,7 @@ impl SlotState {
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
+            delivery_failure_notified: false,
             applied_mcp_fingerprint: None,
             pending_mcp_fingerprint: None,
             mcp_refresh_in_progress: false,
@@ -544,12 +548,16 @@ impl SlotWorkCoordinator {
         let batch_id = generate_id();
         let mut mailbox_message_ids = Vec::new();
         let mut team_run_ids = Vec::new();
+        let mut work_sources = Vec::new();
         for intent_id in &message_intent_ids {
             let intent = state.intents.get_mut(intent_id).expect("queued intent exists");
             intent.state = WorkIntentState::Starting {
                 batch_id: batch_id.clone(),
                 operation_id,
             };
+            if !work_sources.contains(&intent.source) {
+                work_sources.push(intent.source);
+            }
             if let Some(message_id) = &intent.mailbox_message_id {
                 mailbox_message_ids.push(message_id.clone());
             }
@@ -559,6 +567,7 @@ impl SlotWorkCoordinator {
                 team_run_ids.push(team_run_id.clone());
             }
         }
+        let primary_work_source = head_source.unwrap_or(WorkSource::RecoveryDrain);
         let batch = WorkBatch {
             batch_id,
             session_generation: self.session_generation.clone(),
@@ -567,6 +576,8 @@ impl SlotWorkCoordinator {
             mailbox_message_ids,
             observed_message_ids: Vec::new(),
             highest_priority: priority,
+            primary_work_source,
+            work_sources,
             team_run_ids: team_run_ids.clone(),
             operation_id,
             is_command,
@@ -1510,6 +1521,7 @@ impl SlotWorkCoordinator {
             return BatchFailureResult {
                 commit_result: CommitResult::StaleOwner,
                 exhausted_message_ids: Vec::new(),
+                retry_attempt: 0,
             };
         }
         for intent_id in &batch.intent_ids {
@@ -1520,10 +1532,14 @@ impl SlotWorkCoordinator {
         let slot = state.slots.get_mut(&batch.slot_id).expect("current batch slot exists");
         slot.active = None;
         let mut exhausted_message_ids = Vec::new();
+        let mut retry_attempt: u8 = 0;
         match delivery {
             DeliveryOutcome::NotFailed => {
                 for message_id in &batch.mailbox_message_ids {
                     slot.delivery_failure_counts.remove(message_id);
+                }
+                if matches!(terminal_state, WorkIntentState::Completed) {
+                    slot.delivery_failure_notified = false;
                 }
             }
             DeliveryOutcome::Failed => {
@@ -1535,6 +1551,7 @@ impl SlotWorkCoordinator {
                 for message_id in &batch.mailbox_message_ids {
                     let failure_count = slot.delivery_failure_counts.entry(message_id.clone()).or_default();
                     *failure_count = failure_count.saturating_add(1);
+                    retry_attempt = retry_attempt.max(*failure_count);
                     if *failure_count >= MAX_MESSAGE_DELIVERY_FAILURES {
                         exhausted_message_ids.push(message_id.clone());
                     }
@@ -1557,11 +1574,79 @@ impl SlotWorkCoordinator {
             operation_id = batch.operation_id,
             classification,
             exhausted_message_count = exhausted_message_ids.len(),
+            retry_attempt,
             "team work batch terminal"
         );
         BatchFailureResult {
             commit_result: CommitResult::Committed,
             exhausted_message_ids,
+            retry_attempt,
+        }
+    }
+
+    /// Returns the highest queued priority lane for `slot_id` when the slot is
+    /// idle, ready, unpaused, and has queued work (without claiming it).
+    pub(crate) fn pending_highest_priority(&self, slot_id: &str) -> Option<WorkPriority> {
+        let state = self.lock_state();
+        let slot = state.slots.get(slot_id)?;
+        if slot.removed
+            || slot.paused
+            || slot.active.is_some()
+            || !matches!(slot.runtime_constraint, RuntimeConstraint::Ready)
+        {
+            return None;
+        }
+        [
+            WorkPriority::Foreground,
+            WorkPriority::Control,
+            WorkPriority::Directed,
+            WorkPriority::Background,
+        ]
+        .into_iter()
+        .find(|&priority| !slot.queue(priority).is_empty())
+    }
+
+    /// Returns true if any non-lead teammate slot currently has an active batch
+    /// or non-empty queued work (excluding removed or paused slots).
+    pub(crate) fn has_queued_or_active_teammate_work(&self, lead_slot_id: Option<&str>) -> bool {
+        let state = self.lock_state();
+        for (slot_id, slot) in &state.slots {
+            if lead_slot_id == Some(slot_id.as_str()) || slot.removed || slot.paused {
+                continue;
+            }
+            if slot.active.is_some()
+                || !slot.foreground.is_empty()
+                || !slot.control.is_empty()
+                || !slot.directed.is_empty()
+                || !slot.background.is_empty()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Marks that a `DeliveryFailureNotification` has been emitted for `slot_id`.
+    /// Returns `true` only on the first call since the slot's last successful
+    /// turn (or explicit reset), ensuring at most one notice per teammate failure streak.
+    pub(crate) fn mark_delivery_failure_notified(&self, slot_id: &str) -> bool {
+        let mut state = self.lock_state();
+        let Some(slot) = state.slots.get_mut(slot_id) else {
+            return false;
+        };
+        if slot.delivery_failure_notified {
+            return false;
+        }
+        slot.delivery_failure_notified = true;
+        true
+    }
+
+    /// Clears the per-teammate delivery failure notice guard (e.g. after a
+    /// manual runtime restart or context reset).
+    pub(crate) fn clear_delivery_failure_notified(&self, slot_id: &str) {
+        let mut state = self.lock_state();
+        if let Some(slot) = state.slots.get_mut(slot_id) {
+            slot.delivery_failure_notified = false;
         }
     }
 

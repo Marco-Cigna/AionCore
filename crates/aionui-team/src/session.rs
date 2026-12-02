@@ -1,17 +1,19 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
     TeamAgentRuntimeStatus, TeamChildTurnPayload, TeamContextResetNotice, TeamContextResetRuntimeStatus,
-    TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse,
-    TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
+    TeamEfficiencySettings, TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus,
+    TeamQueuedPolicy, TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
-use aionui_common::{AgentKillReason, generate_id};
+use aionui_common::{AgentKillReason, TimestampMs, generate_id};
 use aionui_db::ITeamRepository;
+use aionui_db::models::TeamTurnUsageRow;
 use aionui_realtime::EventBroadcaster;
+use dashmap::DashMap;
 use tracing::{info, warn};
 
 use crate::error::TeamError;
@@ -27,21 +29,24 @@ use crate::message_projection::{
     TeamMessageProjection, TeamProjectionMessageStore, TeamProjectionRequest, TeamProjectionSource, teammate_dedupe_key,
 };
 use crate::ports::{
-    AgentTurnCancellationPort, AgentTurnExecutionPort, NativeSlashCommandPort, NoopNativeSlashCommandPort,
-    SlashCommandRecognition,
+    AgentTurnCancellationPort, AgentTurnExecutionPort, AgentTurnUsage, NativeSlashCommandPort,
+    NoopNativeSlashCommandPort, SlashCommandRecognition,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
-use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
+use crate::prompts::{
+    WakeTaskBoardSnapshot, build_lead_prompt_for_transport, build_teammate_prompt_for_transport,
+    build_wake_payload_with_diff,
+};
 use crate::provisioning::PersistSpawnedAgentRequest;
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
 use crate::task_board::TaskBoard;
 use crate::team_run::{TeamRunManager, target_role_for};
-use crate::types::{MailboxMessage, MailboxMessageType, Team, TeamAgent, TeammateRole, TeammateStatus};
+use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
     CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
     MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
-    WorkBatch,
+    WorkBatch, WorkPriority,
 };
 use crate::work_source::WorkSource;
 
@@ -60,6 +65,12 @@ pub struct WakeInput {
     pub unread: Vec<crate::types::MailboxMessage>,
     /// Role of the wake target.
     pub agent_role: TeammateRole,
+    /// Backend identifier of the wake target (e.g. "claude", "codex", "gemini").
+    pub agent_backend: String,
+    /// Configured model identifier of the wake target, if any.
+    pub agent_model: Option<String>,
+    /// Active `InProgress` task owned by this slot when the wake was prepared, if any.
+    pub active_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +107,7 @@ pub struct SpawnAgentRequest {
 
 pub struct TeamSession {
     team: Team,
+    repo: Arc<dyn ITeamRepository>,
     scheduler: Arc<TeammateManager>,
     mailbox: Arc<Mailbox>,
     task_board: Arc<TaskBoard>,
@@ -134,6 +146,8 @@ pub struct TeamSession {
     /// `TeamSession`, even for the same team id.
     member_runtimes: Arc<MemberRuntimeRegistry>,
     prompt_dump: TeamPromptDumpConfig,
+    /// Per-slot last rendered task-board snapshot used to compute wake diffs (Phase 1.5).
+    last_wake_board_snapshots: DashMap<String, WakeTaskBoardSnapshot>,
     /// Set after the session lifecycle performs its system recovery mailbox scan.
     /// Written by `try_start_recovery_drain` and read by later scan attempts so
     /// ordinary event-loop notifications cannot repeatedly create recovery runs.
@@ -194,7 +208,7 @@ impl TeamSession {
             broadcaster.clone(),
         ));
         let mailbox = Arc::new(Mailbox::new_for_user(repo.clone(), user_id.clone()).with_events(emitter.clone()));
-        let task_board = Arc::new(TaskBoard::new_for_user(repo, user_id.clone()).with_events(emitter.clone()));
+        let task_board = Arc::new(TaskBoard::new_for_user(repo.clone(), user_id.clone()).with_events(emitter.clone()));
         let member_runtimes = Arc::new(MemberRuntimeRegistry::new(generate_id()));
         let team_run_manager = Arc::new(TeamRunManager::new(team.id.clone(), emitter.clone()));
         let work_coordinator = Arc::new(SlotWorkCoordinator::new(
@@ -203,13 +217,14 @@ impl TeamSession {
             team_run_manager.clone(),
         ));
 
-        let scheduler = Arc::new(TeammateManager::new(
+        let scheduler = Arc::new(TeammateManager::new_with_efficiency_settings(
             team.id.clone(),
             user_id.clone(),
             &team.agents,
             mailbox.clone(),
             task_board.clone(),
             broadcaster.clone(),
+            team.efficiency_settings.clone(),
         ));
 
         let auth_token = aionui_common::generate_id();
@@ -233,6 +248,7 @@ impl TeamSession {
 
         Ok(Self {
             team,
+            repo,
             scheduler,
             mailbox,
             task_board,
@@ -251,6 +267,7 @@ impl TeamSession {
             event_loops,
             member_runtimes,
             prompt_dump,
+            last_wake_board_snapshots: DashMap::new(),
             recovery_scan_completed: AtomicBool::new(false),
         })
     }
@@ -426,6 +443,10 @@ impl TeamSession {
                     .into_iter()
                     .map(|member| member.slot_id)
                     .collect();
+                let active_task_id = tasks
+                    .iter()
+                    .find(|task| task.status == TaskStatus::InProgress && task.owner.as_deref() == Some(slot_id))
+                    .map(|task| task.id.clone());
                 let (first_message, needs_role_prompt) = if batch.is_command {
                     // ELECTRON-3RN: a recognized slash command turn is sent bare —
                     // the turn's first content block is the raw command so the
@@ -441,8 +462,23 @@ impl TeamSession {
                         .unwrap_or_default();
                     (command, false)
                 } else {
-                    let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
+                    let wake_diff_enabled = self.scheduler.efficiency_settings().wake_diff_enabled;
+                    let prev_snapshot = if needs_role_prompt {
+                        self.last_wake_board_snapshots.remove(slot_id);
+                        None
+                    } else {
+                        self.last_wake_board_snapshots.get(slot_id).map(|entry| entry.clone())
+                    };
+                    let (wake_body, next_snapshot) = build_wake_payload_with_diff(
+                        &agent,
+                        &tasks,
+                        &claimed_unread,
+                        &current_slot_ids,
+                        prev_snapshot.as_ref(),
+                        wake_diff_enabled,
+                    );
+                    self.last_wake_board_snapshots.insert(slot_id.to_owned(), next_snapshot);
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
                         let role_prompt = match agent.role {
@@ -492,6 +528,7 @@ impl TeamSession {
                     ),
                 }
 
+                let agent_model = (!agent.model.trim().is_empty()).then(|| agent.model.clone());
                 Ok(PrepareBatchResult::Execute {
                     batch: Box::new(batch),
                     input: WakeInput {
@@ -499,6 +536,9 @@ impl TeamSession {
                         first_message,
                         unread: claimed_unread,
                         agent_role: agent.role,
+                        agent_backend: agent.backend,
+                        agent_model,
+                        active_task_id,
                     },
                 })
             }
@@ -2040,6 +2080,7 @@ impl TeamSession {
         &self,
         slot_id: &str,
         abandoned_count: usize,
+        error_summary: Option<&str>,
     ) -> Result<(), TeamError> {
         let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
             return Ok(());
@@ -2048,9 +2089,17 @@ impl TeamSession {
             // The lead itself stalled; there is no higher authority to notify.
             return Ok(());
         }
+        let reason_suffix = error_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let truncated: String = s.chars().take(240).collect();
+                format!(" Last error: {truncated}")
+            })
+            .unwrap_or_default();
         let content = format!(
             "Teammate {slot_id} could not process {abandoned_count} queued message(s) after \
-             {MAX_MESSAGE_DELIVERY_FAILURES} delivery attempts. Those messages were dropped and the \
+             {MAX_MESSAGE_DELIVERY_FAILURES} delivery attempts.{reason_suffix} Those messages were dropped and the \
              teammate is now paused: it will not pick up new work until you interrupt it with \
              team_interrupt_agent or the user intervenes. Check on it before assigning more work."
         );
@@ -2066,6 +2115,96 @@ impl TeamSession {
             .await?;
         self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailureNotification)
             .await
+    }
+
+    pub fn efficiency_settings(&self) -> TeamEfficiencySettings {
+        self.scheduler.efficiency_settings()
+    }
+
+    pub fn set_efficiency_settings(&self, settings: TeamEfficiencySettings) {
+        self.scheduler.set_efficiency_settings(settings);
+    }
+
+    /// Returns the background-batch coalesce window when `slot_id` currently
+    /// has ONLY Background-priority work queued (Phase 1.3).
+    pub(crate) fn background_batch_window(&self, slot_id: &str) -> Option<Duration> {
+        let window_ms = self.scheduler.efficiency_settings().background_batch_window_ms;
+        if window_ms == 0 {
+            return None;
+        }
+        if self.work_coordinator.pending_highest_priority(slot_id) == Some(WorkPriority::Background) {
+            Some(Duration::from_millis(window_ms))
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if any non-lead teammate has active or queued work in the coordinator.
+    pub(crate) async fn has_queued_or_active_teammate_work(&self) -> bool {
+        let lead_slot_id = self.scheduler.find_lead_slot_id().await;
+        self.work_coordinator
+            .has_queued_or_active_teammate_work(lead_slot_id.as_deref())
+    }
+
+    pub(crate) fn clear_wake_board_snapshot(&self, slot_id: &str) {
+        self.last_wake_board_snapshots.remove(slot_id);
+    }
+
+    pub(crate) fn clear_delivery_failure_notified(&self, slot_id: &str) {
+        self.work_coordinator.clear_delivery_failure_notified(slot_id);
+    }
+
+    /// Best-effort persistence of a single turn's usage & context telemetry (Phase 0.3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_turn_usage(
+        &self,
+        slot_id: &str,
+        conversation_id: &str,
+        turn_id: &str,
+        task_id: Option<String>,
+        work_source: WorkSource,
+        backend: &str,
+        model: Option<String>,
+        status: &str,
+        usage: Option<&AgentTurnUsage>,
+        started_at: TimestampMs,
+        finished_at: TimestampMs,
+    ) {
+        let row = TeamTurnUsageRow {
+            id: generate_id(),
+            team_id: self.team.id.clone(),
+            slot_id: slot_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            task_id,
+            work_source: work_source.to_string(),
+            backend: backend.to_owned(),
+            model,
+            status: status.to_owned(),
+            input_tokens: usage.and_then(|u| u.input_tokens).and_then(|v| i64::try_from(v).ok()),
+            output_tokens: usage.and_then(|u| u.output_tokens).and_then(|v| i64::try_from(v).ok()),
+            cache_read_tokens: usage
+                .and_then(|u| u.cache_read_tokens)
+                .and_then(|v| i64::try_from(v).ok()),
+            cache_write_tokens: usage
+                .and_then(|u| u.cache_write_tokens)
+                .and_then(|v| i64::try_from(v).ok()),
+            thought_tokens: usage.and_then(|u| u.thought_tokens).and_then(|v| i64::try_from(v).ok()),
+            context_size: usage.and_then(|u| u.context_size).and_then(|v| i64::try_from(v).ok()),
+            context_window: usage.and_then(|u| u.context_window).and_then(|v| i64::try_from(v).ok()),
+            cost_usd: usage.and_then(|u| u.cost_usd),
+            started_at,
+            finished_at,
+        };
+        if let Err(error) = self.repo.insert_turn_usage(&self.user_id, &row).await {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                turn_id,
+                %error,
+                "failed to persist team turn usage record"
+            );
+        }
     }
 
     pub fn task_board(&self) -> &Arc<TaskBoard> {
@@ -2497,6 +2636,8 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                error_message: None,
+                usage: None,
             })
         }
     }
@@ -2549,6 +2690,8 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                error_message: None,
+                usage: None,
             })
         }
     }
@@ -2756,6 +2899,7 @@ mod tests {
             lead_agent_id: Some("lead-1".into()),
             created_at: 1000,
             updated_at: 1000,
+            efficiency_settings: TeamEfficiencySettings::default(),
         }
     }
 

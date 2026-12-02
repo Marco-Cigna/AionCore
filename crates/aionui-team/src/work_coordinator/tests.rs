@@ -1239,3 +1239,60 @@ fn command_during_running_batch_queues_without_preemption() {
     assert!(second.is_command);
     assert_eq!(second.mailbox_message_ids, vec!["c2"]);
 }
+
+#[test]
+fn delivery_failure_notification_guard_fires_once_until_success_or_clear() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+
+    assert!(coordinator.mark_delivery_failure_notified("worker-1"));
+    assert!(
+        !coordinator.mark_delivery_failure_notified("worker-1"),
+        "duplicate exhaustion notice for same teammate must be suppressed"
+    );
+
+    // Explicit clear resets the guard.
+    coordinator.clear_delivery_failure_notified("worker-1");
+    assert!(coordinator.mark_delivery_failure_notified("worker-1"));
+
+    // Completing a batch successfully resets the guard as well.
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "worker-1".into(),
+            role: TeamRunTargetRole::Teammate,
+            source: WorkSource::McpSendMessage,
+            binding: CausalBinding::SystemInitiated { inherit_from: None },
+        })
+        .unwrap();
+    coordinator.commit_enqueue(&lease, Some("m-ok".into())).unwrap();
+    let ReconcileDecision::Claim(batch) = coordinator.next("worker-1") else {
+        panic!("expected batch claim");
+    };
+    assert_eq!(batch.primary_work_source, WorkSource::McpSendMessage);
+    assert_eq!(coordinator.mark_started(&batch, "turn-ok"), StartCommitResult::Accepted);
+    assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
+    assert!(
+        coordinator.mark_delivery_failure_notified("worker-1"),
+        "successful turn must re-arm delivery failure notice guard"
+    );
+}
+
+#[test]
+fn pending_highest_priority_detects_background_only_vs_higher_priority() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+
+    assert_eq!(coordinator.pending_highest_priority("lead-1"), None);
+
+    enqueue(&coordinator, WorkSource::DeliveryFailureNotification, "bg-1");
+    assert_eq!(
+        coordinator.pending_highest_priority("lead-1"),
+        Some(WorkPriority::Background)
+    );
+
+    enqueue(&coordinator, WorkSource::McpSendMessage, "dir-1");
+    assert_eq!(
+        coordinator.pending_highest_priority("lead-1"),
+        Some(WorkPriority::Directed)
+    );
+}

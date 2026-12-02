@@ -855,6 +855,7 @@ async fn exec_send_message(
     } else {
         vec![resolved_to.clone()]
     };
+    let lead_slot_id = scheduler.find_lead_slot_id().await;
     let mut target_results = Vec::with_capacity(targets.len());
     for target in &targets {
         let result = service
@@ -867,6 +868,9 @@ async fn exec_send_message(
             )
             .await
             .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+        if lead_slot_id.as_deref() == Some(target.as_str()) {
+            scheduler.record_messaged_lead(caller_slot_id).await;
+        }
         target_results.push(result);
     }
 
@@ -1181,6 +1185,8 @@ async fn exec_task_create(
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
 
+    scheduler.record_task_updated(caller_slot_id).await;
+
     // Assigning a task to a teammate notifies and wakes it (gated: skips blocked
     // tasks, which wake later via the upstream-completion unblock path).
     maybe_notify_task_owner(scheduler, service, team_id, caller_slot_id, &task, "create").await;
@@ -1211,6 +1217,8 @@ async fn exec_task_update(
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    scheduler.record_task_updated(caller_slot_id).await;
 
     // A (re)assignment to a teammate notifies the new owner.
     if reassigned {

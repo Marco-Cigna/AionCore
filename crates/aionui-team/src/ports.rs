@@ -224,12 +224,29 @@ impl AgentTurnStatus {
     }
 }
 
+/// Per-turn token and context metrics reported by a backend.
+///
+/// Missing fields stay `None` ("unknown") when the backend does not report them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentTurnUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub context_size: Option<u64>,
+    pub context_window: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentTurnOutcome {
     pub conversation_id: String,
     pub turn_id: String,
     pub status: AgentTurnStatus,
     pub runtime: Option<ConversationRuntimeSummary>,
+    pub error_message: Option<String>,
+    pub usage: Option<AgentTurnUsage>,
 }
 
 #[derive(Debug, thiserror::Error)]

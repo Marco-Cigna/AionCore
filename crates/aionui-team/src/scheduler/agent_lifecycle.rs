@@ -13,6 +13,8 @@ impl TeammateManager {
                 agent: agent.clone(),
                 status: TeammateStatus::Idle,
                 needs_role_prompt: true,
+                messaged_lead_this_turn: false,
+                updated_task_this_turn: false,
             },
         );
         self.events.broadcast_agent_spawned(agent);

@@ -12,10 +12,10 @@
 use std::sync::Arc;
 
 use aionui_common::now_ms;
-use aionui_db::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
+use aionui_db::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
 use aionui_db::{
-    ActivityCursor, DbError, ITeamRepository, PageDirection, SqliteTeamRepository, UpdateTaskParams, UpdateTeamParams,
-    init_database_memory,
+    ActivityCursor, DbError, ITeamRepository, PageDirection, SqliteTeamRepository, TeamTurnUsageQuery,
+    UpdateTaskParams, UpdateTeamParams, init_database_memory,
 };
 
 const DEFAULT_USER_ID: &str = "system_default_user";
@@ -48,6 +48,7 @@ fn make_team_for_user(id: &str, user_id: &str, name: &str) -> TeamRow {
         updated_at: now,
         project_id: None,
         folder_id: None,
+        efficiency_settings: None,
     }
 }
 
@@ -1227,4 +1228,125 @@ async fn list_tasks_by_ids_enforces_owner_isolation() {
     // User B asks for the same team/id -> nothing leaks.
     let rows = repo.list_tasks_by_ids("user-b", "t1", &["k1".into()]).await.unwrap();
     assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn team_efficiency_settings_roundtrip_and_turn_usage_queries() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team_for_user("t1", "user-a", "Efficiency Team"))
+        .await
+        .unwrap();
+
+    // Update efficiency_settings JSON on the team.
+    let settings_json = r#"{"idle_notify":"on_silence","background_batch_window_ms":5000}"#.to_owned();
+    repo.update_team(
+        "user-a",
+        "t1",
+        &UpdateTeamParams {
+            efficiency_settings: Some(settings_json.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let loaded = repo.get_team("user-a", "t1").await.unwrap().unwrap();
+    assert_eq!(loaded.efficiency_settings.as_deref(), Some(settings_json.as_str()));
+
+    // Insert one turn with full usage metrics and one turn with unknown (NULL) usage.
+    let row1 = TeamTurnUsageRow {
+        id: "u1".into(),
+        team_id: "t1".into(),
+        slot_id: "slot-lead".into(),
+        conversation_id: "conv-1".into(),
+        turn_id: "turn-1".into(),
+        task_id: Some("task-1".into()),
+        work_source: "user_message".into(),
+        backend: "claude".into(),
+        model: Some("claude-sonnet".into()),
+        status: "completed".into(),
+        input_tokens: Some(1200),
+        output_tokens: Some(350),
+        cache_read_tokens: Some(9000),
+        cache_write_tokens: Some(400),
+        thought_tokens: Some(100),
+        context_size: Some(10950),
+        context_window: Some(200_000),
+        cost_usd: Some(0.012),
+        started_at: 1000,
+        finished_at: 2000,
+    };
+    let row2 = TeamTurnUsageRow {
+        id: "u2".into(),
+        team_id: "t1".into(),
+        slot_id: "slot-dev".into(),
+        conversation_id: "conv-2".into(),
+        turn_id: "turn-2".into(),
+        task_id: None,
+        work_source: "mcp_send_message".into(),
+        backend: "codex".into(),
+        model: Some("gpt-6.1-sol".into()),
+        status: "failed".into(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        thought_tokens: None,
+        context_size: None,
+        context_window: None,
+        cost_usd: None,
+        started_at: 2500,
+        finished_at: 3000,
+    };
+    repo.insert_turn_usage("user-a", &row1).await.unwrap();
+    repo.insert_turn_usage("user-a", &row2).await.unwrap();
+
+    // Ordered by finished_at DESC.
+    let all = repo
+        .list_turn_usage("user-a", "t1", &TeamTurnUsageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, "u2");
+    assert_eq!(all[0].input_tokens, None);
+    assert_eq!(all[1].id, "u1");
+    assert_eq!(all[1].cache_read_tokens, Some(9000));
+
+    // Filter by slot_id and task_id.
+    let by_task = repo
+        .list_turn_usage(
+            "user-a",
+            "t1",
+            &TeamTurnUsageQuery {
+                task_id: Some("task-1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_task.len(), 1);
+    assert_eq!(by_task[0].id, "u1");
+
+    // Cross-user isolation: user-b sees nothing and cannot delete.
+    let leaked = repo
+        .list_turn_usage("user-b", "t1", &TeamTurnUsageQuery::default())
+        .await
+        .unwrap();
+    assert!(leaked.is_empty());
+    repo.delete_turn_usage_by_team("user-b", "t1").await.unwrap();
+    assert_eq!(
+        repo.list_turn_usage("user-a", "t1", &TeamTurnUsageQuery::default())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Owner delete clears all rows.
+    repo.delete_turn_usage_by_team("user-a", "t1").await.unwrap();
+    assert!(
+        repo.list_turn_usage("user-a", "t1", &TeamTurnUsageQuery::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

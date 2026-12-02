@@ -1644,3 +1644,130 @@ async fn notify_shutdown_rejected_noop_when_sender_is_lead() {
     let lead_msgs = mailbox.read_unread("t1", "lead-1").await.unwrap();
     assert!(lead_msgs.is_empty());
 }
+
+#[tokio::test]
+async fn idle_policy_passive_writes_mail_without_waking_when_settled_wake_disabled() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new_with_efficiency_settings(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox.clone(),
+        task_board,
+        broadcaster,
+        aionui_api_types::TeamEfficiencySettings {
+            idle_notify: aionui_api_types::IdleNotifyPolicy::Passive,
+            team_settled_wake: false,
+            ..Default::default()
+        },
+    );
+
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    let wake = mgr.mark_idle("worker-1", Some("done")).await.unwrap();
+    assert_eq!(wake, None, "passive policy without settled wake must not wake lead");
+
+    let lead_msgs = mailbox.read_unread("t1", "lead-1").await.unwrap();
+    assert_eq!(lead_msgs.len(), 1);
+    assert_eq!(lead_msgs[0].msg_type, MailboxMessageType::IdleNotification);
+}
+
+#[tokio::test]
+async fn idle_policy_skips_idle_mail_and_wake_when_teammate_already_messaged_lead() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox.clone(),
+        task_board,
+        broadcaster,
+    );
+
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.record_messaged_lead("worker-1").await;
+    let wake = mgr.mark_idle("worker-1", Some("done")).await.unwrap();
+    assert_eq!(
+        wake, None,
+        "must not double-wake lead after teammate already messaged lead"
+    );
+
+    let lead_msgs = mailbox.read_unread("t1", "lead-1").await.unwrap();
+    assert!(
+        lead_msgs.is_empty(),
+        "must not write a separate idle mail when teammate already messaged lead"
+    );
+}
+
+#[tokio::test]
+async fn team_settled_signal_wakes_lead_once_only_when_no_queued_work_remains() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox, task_board, broadcaster);
+
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    // Another teammate still has queued work -> do not fire settled signal yet.
+    let wake_while_queued = mgr.mark_idle_with_queue_state("worker-1", None, true).await.unwrap();
+    assert_eq!(wake_while_queued, None);
+
+    // Once nothing is queued and all teammates are settled -> wake lead ONCE.
+    mgr.set_status("worker-2", TeammateStatus::Working).await.unwrap();
+    let wake_once = mgr.mark_idle_with_queue_state("worker-2", None, false).await.unwrap();
+    assert_eq!(wake_once.as_deref(), Some("lead-1"));
+
+    // A redundant idle transition in the same settled wave must NOT wake lead again.
+    let wake_dup = mgr.mark_idle_with_queue_state("worker-1", None, false).await.unwrap();
+    assert_eq!(wake_dup, None);
+
+    // Starting a new wave resets the settled guard.
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    let wake_next_wave = mgr.mark_idle_with_queue_state("worker-1", None, false).await.unwrap();
+    assert_eq!(wake_next_wave.as_deref(), Some("lead-1"));
+}
+
+#[tokio::test]
+async fn idle_policy_on_silence_wakes_lead_only_when_teammate_neither_messaged_nor_updated_task() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new_with_efficiency_settings(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox,
+        task_board,
+        broadcaster,
+        aionui_api_types::TeamEfficiencySettings {
+            idle_notify: aionui_api_types::IdleNotifyPolicy::OnSilence,
+            team_settled_wake: false,
+            ..Default::default()
+        },
+    );
+
+    // Keep worker-2 busy so settled wake cannot fire.
+    mgr.set_status("worker-2", TeammateStatus::Working).await.unwrap();
+
+    // Case 1: worker-1 updated a task -> not silent -> no wake.
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.record_task_updated("worker-1").await;
+    assert_eq!(mgr.mark_idle("worker-1", None).await.unwrap(), None);
+
+    // Case 2: worker-1 ended silently -> wakes lead immediately.
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    assert_eq!(
+        mgr.mark_idle("worker-1", None).await.unwrap().as_deref(),
+        Some("lead-1")
+    );
+}

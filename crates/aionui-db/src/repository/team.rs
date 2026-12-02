@@ -1,5 +1,5 @@
 use crate::error::DbError;
-use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
+use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
 
 /// Sort/paging direction for the activity feed cursor queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,17 @@ pub struct UpdateTeamParams {
     /// Project binding (project-bind side branch); `Some` sets the column.
     pub project_id: Option<String>,
     pub folder_id: Option<String>,
+    /// JSON-serialized `TeamEfficiencySettings`; `Some` sets the column.
+    pub efficiency_settings: Option<String>,
+}
+
+/// Optional filters for listing `team_turn_usage` rows.
+#[derive(Debug, Clone, Default)]
+pub struct TeamTurnUsageQuery {
+    pub slot_id: Option<String>,
+    pub task_id: Option<String>,
+    pub since_ms: Option<i64>,
+    pub limit: Option<i64>,
 }
 
 /// Parameters for updating a task record.
@@ -215,4 +226,26 @@ pub trait ITeamRepository: Send + Sync {
 
     /// Deletes all tasks belonging to a team.
     async fn delete_tasks_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError>;
+
+    // ── Turn Usage Metrics ───────────────────────────────────────────
+
+    /// Records a single turn usage row for a team member.
+    async fn insert_turn_usage(&self, _user_id: &str, _row: &TeamTurnUsageRow) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Lists recorded turn usage rows for a team ordered by `finished_at DESC`.
+    async fn list_turn_usage(
+        &self,
+        _user_id: &str,
+        _team_id: &str,
+        _query: &TeamTurnUsageQuery,
+    ) -> Result<Vec<TeamTurnUsageRow>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes all recorded turn usage rows belonging to a team.
+    async fn delete_turn_usage_by_team(&self, _user_id: &str, _team_id: &str) -> Result<(), DbError> {
+        Ok(())
+    }
 }

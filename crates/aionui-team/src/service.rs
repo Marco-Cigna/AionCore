@@ -808,6 +808,7 @@ impl TeamSessionService {
             updated_at: now,
             project_id,
             folder_id,
+            efficiency_settings: None,
         };
         self.repo.create_team(&row).await?;
 
@@ -819,6 +820,7 @@ impl TeamSessionService {
             lead_agent_id,
             created_at: now,
             updated_at: now,
+            efficiency_settings: aionui_api_types::TeamEfficiencySettings::default(),
         };
 
         info!(
@@ -891,6 +893,7 @@ impl TeamSessionService {
 
         self.repo.delete_mailbox_by_team(user_id, team_id).await?;
         self.repo.delete_tasks_by_team(user_id, team_id).await?;
+        self.repo.delete_turn_usage_by_team(user_id, team_id).await?;
         self.repo.delete_team(user_id, team_id).await?;
 
         // Cascade the team's sidebar ordering row (design §4.3, path 2). Members'
@@ -905,6 +908,86 @@ impl TeamSessionService {
         info!(team_id = %team_id, "Team removed");
         self.broadcast_team_removed(user_id, team_id);
         Ok(())
+    }
+
+    /// Returns per-member and per-task turn usage summaries for a team (Phase 0.3).
+    pub async fn get_team_usage(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: Option<String>,
+        task_id: Option<String>,
+        since_ms: Option<i64>,
+        recent_limit: usize,
+    ) -> Result<aionui_api_types::TeamUsageSummaryResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let query = aionui_db::TeamTurnUsageQuery {
+            slot_id,
+            task_id,
+            since_ms,
+            limit: None,
+        };
+        let rows = self.repo.list_turn_usage(user_id, team_id, &query).await?;
+        let clamped_limit = recent_limit.clamp(1, 500);
+        Ok(crate::usage::summarize_team_usage(
+            team_id,
+            &team.agents,
+            &rows,
+            clamped_limit,
+        ))
+    }
+
+    /// Reads the team's persisted efficiency settings (falling back to defaults).
+    pub async fn get_efficiency_settings(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<aionui_api_types::TeamEfficiencySettings, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        Ok(team.efficiency_settings)
+    }
+
+    /// Updates a team's efficiency settings in SQLite and propagates them to
+    /// the live `TeamSession` if active.
+    pub async fn update_efficiency_settings(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        req: aionui_api_types::UpdateTeamEfficiencySettingsRequest,
+    ) -> Result<aionui_api_types::TeamEfficiencySettings, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let mut settings = team.efficiency_settings;
+        if let Some(idle_notify) = req.idle_notify {
+            settings.idle_notify = idle_notify;
+        }
+        if let Some(team_settled_wake) = req.team_settled_wake {
+            settings.team_settled_wake = team_settled_wake;
+        }
+        if let Some(window_ms) = req.background_batch_window_ms {
+            settings.background_batch_window_ms = window_ms;
+        }
+        if let Some(wake_diff_enabled) = req.wake_diff_enabled {
+            settings.wake_diff_enabled = wake_diff_enabled;
+        }
+        if let Some(backoff_ms) = req.delivery_retry_backoff_ms {
+            settings.delivery_retry_backoff_ms = backoff_ms;
+        }
+        let settings = settings.normalized();
+        let serialized = serde_json::to_string(&settings)?;
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    efficiency_settings: Some(serialized),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) {
+            session.set_efficiency_settings(settings.clone());
+        }
+        Ok(settings)
     }
 
     /// Tear down a team's live runtime and every member agent process WITHOUT
@@ -2980,6 +3063,8 @@ impl TeamSessionService {
             preserved_unread_count,
             "team member context reset anchor cleared"
         );
+        session.clear_wake_board_snapshot(slot_id);
+        session.clear_delivery_failure_notified(slot_id);
         let role_prompt_error = session.scheduler().require_role_prompt(slot_id).await.err();
         if let Some(error) = &role_prompt_error {
             warn!(

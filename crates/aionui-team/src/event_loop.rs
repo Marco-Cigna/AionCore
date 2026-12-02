@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -8,6 +9,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
+use aionui_common::now_ms;
 
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT};
 use crate::mailbox::Mailbox;
@@ -156,9 +158,28 @@ async fn run_event_loop(
             if *shutdown_rx.borrow() {
                 return;
             }
+            // Phase 1.3: coalesce Background-priority wakes briefly so multiple
+            // background mails land in one turn. Higher-priority work breaks out
+            // of the window immediately.
+            if let Some(window) = ctx.session.background_batch_window(&ctx.slot_id) {
+                let deadline = tokio::time::Instant::now() + window;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|stopped| *stopped) => return,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = notify.notified() => {
+                            if ctx.session.background_batch_window(&ctx.slot_id).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             match ctx.session.prepare_next_batch(&ctx.slot_id).await {
                 Ok(PrepareBatchResult::Execute { batch, input }) => {
-                    if execute_and_finalize(&ctx, *batch, input).await == ExecuteResult::WaitForSignal {
+                    if execute_and_finalize(&ctx, *batch, input, &mut shutdown_rx).await == ExecuteResult::WaitForSignal
+                    {
                         break;
                     }
                 }
@@ -190,9 +211,19 @@ enum ExecuteResult {
     WaitForSignal,
 }
 
-async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
+async fn execute_and_finalize(
+    ctx: &AgentLoopContext,
+    batch: WorkBatch,
+    input: WakeInput,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> ExecuteResult {
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
+
+    let agent_backend = input.agent_backend.clone();
+    let agent_model = input.agent_model.clone();
+    let active_task_id = input.active_task_id.clone();
+    let started_at = now_ms();
 
     let files = input
         .unread
@@ -330,14 +361,57 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 error = %error,
                 "agent turn start failed"
             );
+            let error_summary = error.to_string();
+            ctx.session.clear_wake_board_snapshot(&ctx.slot_id);
+            ctx.session
+                .record_turn_usage(
+                    &ctx.slot_id,
+                    &input.conversation_id,
+                    &batch.batch_id,
+                    active_task_id,
+                    batch.primary_work_source,
+                    &agent_backend,
+                    agent_model,
+                    "failed",
+                    None,
+                    started_at,
+                    now_ms(),
+                )
+                .await;
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
-            finalize_failed_delivery(ctx, &batch, &failure).await;
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+            finalize_failed_delivery(ctx, &batch, &failure, Some(&error_summary), shutdown_rx).await;
             return ExecuteResult::ContinueDraining;
         }
     };
 
-    let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
+    let finished_at = now_ms();
+    let is_cancelled = ctx.session.work_coordinator().is_batch_cancelled(&batch);
+    let usage_status = if is_cancelled {
+        "cancelled"
+    } else if outcome.status.is_success() {
+        "completed"
+    } else {
+        "failed"
+    };
+    ctx.session
+        .record_turn_usage(
+            &ctx.slot_id,
+            &outcome.conversation_id,
+            &outcome.turn_id,
+            active_task_id,
+            batch.primary_work_source,
+            &agent_backend,
+            agent_model,
+            usage_status,
+            outcome.usage.as_ref(),
+            started_at,
+            finished_at,
+        )
+        .await;
+
+    let mut should_finalize_idle = true;
+    let (terminal_status, terminal_team_run_ids) = if is_cancelled {
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
@@ -350,9 +424,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             completion.team_run_ids,
         )
     } else {
+        should_finalize_idle = false;
+        ctx.session.clear_wake_board_snapshot(&ctx.slot_id);
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
-        finalize_failed_delivery(ctx, &batch, &failure).await;
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+        finalize_failed_delivery(ctx, &batch, &failure, outcome.error_message.as_deref(), shutdown_rx).await;
         (
             (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
             batch.team_run_ids.clone(),
@@ -378,12 +454,19 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
     }
 
-    finalize_scheduler_turn(ctx).await;
+    if should_finalize_idle {
+        finalize_scheduler_turn(ctx).await;
+    }
     ExecuteResult::ContinueDraining
 }
 
 async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
-    match ctx.scheduler.finalize_turn(&ctx.slot_id).await {
+    let any_teammate_queued = ctx.session.has_queued_or_active_teammate_work().await;
+    match ctx
+        .scheduler
+        .finalize_turn_with_queue_state(&ctx.slot_id, any_teammate_queued)
+        .await
+    {
         Ok(Some(wake_target)) if wake_target != ctx.slot_id => {
             if let Err(error) = ctx
                 .session
@@ -409,8 +492,34 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
     }
 }
 
-async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {
+async fn finalize_failed_delivery(
+    ctx: &AgentLoopContext,
+    batch: &WorkBatch,
+    failure: &BatchFailureResult,
+    error_summary: Option<&str>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
     if failure.exhausted_message_ids.is_empty() {
+        // Phase 1.4: quiet delivery retry with exponential backoff — do not wake
+        // or notify the Lead before the final retry fails.
+        let base_ms = ctx.session.efficiency_settings().delivery_retry_backoff_ms;
+        if base_ms > 0 {
+            let shift = failure.retry_attempt.saturating_sub(1).min(4);
+            let delay_ms = base_ms.saturating_mul(1u64 << shift).min(30_000);
+            debug!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                attempt = failure.retry_attempt,
+                delay_ms,
+                "backing off before quiet team delivery retry"
+            );
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|stopped| *stopped) => {}
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+        }
         return;
     }
     warn!(
@@ -421,11 +530,24 @@ async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, fai
         "team batch delivery retry limit reached; messages abandoned and slot paused"
     );
     mark_message_ids_read(ctx, batch, &failure.exhausted_message_ids).await;
-    // The slot is now paused and only a user or lead intervention can resume it,
-    // so the lead has to hear about it or it will wait on a teammate forever.
+    // Phase 1.4: notify the Lead at most once per teammate failure streak until
+    // the teammate succeeds on a turn (or its runtime is restarted/reset).
+    if !ctx
+        .session
+        .work_coordinator()
+        .mark_delivery_failure_notified(&ctx.slot_id)
+    {
+        debug!(
+            team_id = %ctx.team_id,
+            slot_id = %ctx.slot_id,
+            batch_id = %batch.batch_id,
+            "suppressing duplicate delivery exhaustion notice to lead"
+        );
+        return;
+    }
     if let Err(error) = ctx
         .session
-        .notify_leader_delivery_exhausted(&ctx.slot_id, failure.exhausted_message_ids.len())
+        .notify_leader_delivery_exhausted(&ctx.slot_id, failure.exhausted_message_ids.len(), error_summary)
         .await
     {
         warn!(

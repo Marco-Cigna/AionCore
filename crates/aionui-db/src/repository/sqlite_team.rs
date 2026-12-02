@@ -2,8 +2,10 @@ use aionui_common::now_ms;
 use sqlx::SqlitePool;
 
 use crate::error::DbError;
-use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
-use crate::repository::team::{ActivityCursor, ITeamRepository, PageDirection, UpdateTaskParams, UpdateTeamParams};
+use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
+use crate::repository::team::{
+    ActivityCursor, ITeamRepository, PageDirection, TeamTurnUsageQuery, UpdateTaskParams, UpdateTeamParams,
+};
 
 /// SQLite-backed implementation of [`ITeamRepository`].
 #[derive(Clone, Debug)]
@@ -23,8 +25,8 @@ impl ITeamRepository for SqliteTeamRepository {
 
     async fn create_team(&self, row: &TeamRow) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, lead_agent_id, session_mode, agents_version, created_at, updated_at, project_id, folder_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, lead_agent_id, session_mode, agents_version, created_at, updated_at, project_id, folder_id, efficiency_settings) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.id)
         .bind(&row.user_id)
@@ -39,6 +41,7 @@ impl ITeamRepository for SqliteTeamRepository {
         .bind(row.updated_at)
         .bind(&row.project_id)
         .bind(&row.folder_id)
+        .bind(&row.efficiency_settings)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -103,6 +106,9 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.folder_id.is_some() {
             set_clauses.push("folder_id = ?");
         }
+        if params.efficiency_settings.is_some() {
+            set_clauses.push("efficiency_settings = ?");
+        }
 
         if set_clauses.is_empty() {
             return Ok(());
@@ -135,6 +141,9 @@ impl ITeamRepository for SqliteTeamRepository {
         }
         if let Some(ref folder_id) = params.folder_id {
             query = query.bind(folder_id);
+        }
+        if let Some(ref efficiency_settings) = params.efficiency_settings {
+            query = query.bind(efficiency_settings);
         }
         query = query.bind(now_ms());
         query = query.bind(user_id);
@@ -732,6 +741,104 @@ impl ITeamRepository for SqliteTeamRepository {
             "DELETE FROM team_tasks \
              WHERE team_id = ? \
                AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // ── Turn Usage Metrics ───────────────────────────────────────────
+
+    async fn insert_turn_usage(&self, user_id: &str, row: &TeamTurnUsageRow) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO team_turn_usage \
+             (id, team_id, slot_id, conversation_id, turn_id, task_id, work_source, backend, model, status, \
+              input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thought_tokens, \
+              context_size, context_window, cost_usd, started_at, finished_at) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+             WHERE EXISTS (SELECT 1 FROM teams t WHERE t.id = ? AND t.user_id = ?)",
+        )
+        .bind(&row.id)
+        .bind(&row.team_id)
+        .bind(&row.slot_id)
+        .bind(&row.conversation_id)
+        .bind(&row.turn_id)
+        .bind(&row.task_id)
+        .bind(&row.work_source)
+        .bind(&row.backend)
+        .bind(&row.model)
+        .bind(&row.status)
+        .bind(row.input_tokens)
+        .bind(row.output_tokens)
+        .bind(row.cache_read_tokens)
+        .bind(row.cache_write_tokens)
+        .bind(row.thought_tokens)
+        .bind(row.context_size)
+        .bind(row.context_window)
+        .bind(row.cost_usd)
+        .bind(row.started_at)
+        .bind(row.finished_at)
+        .bind(&row.team_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_turn_usage(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        query_params: &TeamTurnUsageQuery,
+    ) -> Result<Vec<TeamTurnUsageRow>, DbError> {
+        let mut sql = String::from(
+            "SELECT u.id, u.team_id, u.slot_id, u.conversation_id, u.turn_id, u.task_id, u.work_source, \
+                    u.backend, u.model, u.status, u.input_tokens, u.output_tokens, u.cache_read_tokens, \
+                    u.cache_write_tokens, u.thought_tokens, u.context_size, u.context_window, u.cost_usd, \
+                    u.started_at, u.finished_at \
+             FROM team_turn_usage u \
+             INNER JOIN teams t ON t.id = u.team_id \
+             WHERE u.team_id = ? AND t.user_id = ?",
+        );
+        if query_params.slot_id.is_some() {
+            sql.push_str(" AND u.slot_id = ?");
+        }
+        if query_params.task_id.is_some() {
+            sql.push_str(" AND u.task_id = ?");
+        }
+        if query_params.since_ms.is_some() {
+            sql.push_str(" AND u.finished_at >= ?");
+        }
+        sql.push_str(" ORDER BY u.finished_at DESC, u.id DESC");
+        if query_params.limit.is_some() {
+            sql.push_str(" LIMIT ?");
+        }
+
+        let mut query = sqlx::query_as::<_, TeamTurnUsageRow>(&sql).bind(team_id).bind(user_id);
+        if let Some(ref slot_id) = query_params.slot_id {
+            query = query.bind(slot_id);
+        }
+        if let Some(ref task_id) = query_params.task_id {
+            query = query.bind(task_id);
+        }
+        if let Some(since_ms) = query_params.since_ms {
+            query = query.bind(since_ms);
+        }
+        if let Some(limit) = query_params.limit {
+            query = query.bind(limit);
+        }
+
+        let rows = query.fetch_all(&self.pool).await?;
+        Ok(rows)
+    }
+
+    async fn delete_turn_usage_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM team_turn_usage \
+             WHERE team_id = ? \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_turn_usage.team_id AND t.user_id = ?)",
         )
         .bind(team_id)
         .bind(user_id)

@@ -67,6 +67,7 @@ impl ITeamRepository for MockTeamRepo {
             updated_at: now_ms(),
             project_id: None,
             folder_id: None,
+            efficiency_settings: None,
         }))
     }
     async fn update_team(&self, _user_id: &str, _id: &str, _p: &UpdateTeamParams) -> Result<(), DbError> {
@@ -1697,6 +1698,8 @@ pub(crate) mod workspace_harness {
                 turn_id: "turn-test".into(),
                 status: AgentTurnStatus::Completed,
                 runtime: None,
+                error_message: None,
+                usage: None,
             })
         }
     }

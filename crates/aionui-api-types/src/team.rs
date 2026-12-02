@@ -595,6 +595,180 @@ pub struct TeamResponse {
     pub leader_assistant_id: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency_settings: Option<TeamEfficiencySettings>,
+}
+
+/// Controls how teammate idle transitions notify and wake the team Lead.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleNotifyPolicy {
+    /// Write idle mail without waking the Lead; it rides along on the next real wake.
+    #[default]
+    Passive,
+    /// Wake the Lead only if the teammate ended its turn without messaging the Lead
+    /// and without updating any task on the board.
+    OnSilence,
+    /// Legacy behaviour: write idle mail and wake the Lead when settled.
+    Always,
+}
+
+/// Default coalesce window (ms) for Background-priority wakes.
+pub const DEFAULT_BACKGROUND_BATCH_WINDOW_MS: u64 = 3_000;
+/// Maximum allowed coalesce window (ms) for Background-priority wakes.
+pub const MAX_BACKGROUND_BATCH_WINDOW_MS: u64 = 30_000;
+/// Default initial backoff (ms) before retrying a failed teammate delivery.
+pub const DEFAULT_DELIVERY_RETRY_BACKOFF_MS: u64 = 2_000;
+/// Maximum allowed initial backoff (ms) for delivery retries.
+pub const MAX_DELIVERY_RETRY_BACKOFF_MS: u64 = 30_000;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_background_batch_window_ms() -> u64 {
+    DEFAULT_BACKGROUND_BATCH_WINDOW_MS
+}
+
+fn default_delivery_retry_backoff_ms() -> u64 {
+    DEFAULT_DELIVERY_RETRY_BACKOFF_MS
+}
+
+/// Per-team efficiency controls (stored as JSON in `teams.efficiency_settings`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamEfficiencySettings {
+    #[serde(default)]
+    pub idle_notify: IdleNotifyPolicy,
+    /// Wake the Lead once when every teammate is settled and no teammate has queued work.
+    #[serde(default = "default_true")]
+    pub team_settled_wake: bool,
+    /// Coalesce window (ms) for Background-priority work so multiple mails land in one turn.
+    #[serde(default = "default_background_batch_window_ms")]
+    pub background_batch_window_ms: u64,
+    /// Send only task-board changes since the member's last wake after the initial full wake.
+    #[serde(default = "default_true")]
+    pub wake_diff_enabled: bool,
+    /// Base backoff (ms) before quietly retrying a failed teammate delivery (doubles per attempt).
+    #[serde(default = "default_delivery_retry_backoff_ms")]
+    pub delivery_retry_backoff_ms: u64,
+}
+
+impl Default for TeamEfficiencySettings {
+    fn default() -> Self {
+        Self {
+            idle_notify: IdleNotifyPolicy::Passive,
+            team_settled_wake: true,
+            background_batch_window_ms: DEFAULT_BACKGROUND_BATCH_WINDOW_MS,
+            wake_diff_enabled: true,
+            delivery_retry_backoff_ms: DEFAULT_DELIVERY_RETRY_BACKOFF_MS,
+        }
+    }
+}
+
+impl TeamEfficiencySettings {
+    /// Returns a clamped copy safe for runtime timers.
+    pub fn normalized(mut self) -> Self {
+        self.background_batch_window_ms = self.background_batch_window_ms.min(MAX_BACKGROUND_BATCH_WINDOW_MS);
+        self.delivery_retry_backoff_ms = self.delivery_retry_backoff_ms.min(MAX_DELIVERY_RETRY_BACKOFF_MS);
+        self
+    }
+}
+
+/// Partial update request for `PATCH /api/teams/{id}/efficiency-settings`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateTeamEfficiencySettingsRequest {
+    pub idle_notify: Option<IdleNotifyPolicy>,
+    pub team_settled_wake: Option<bool>,
+    pub background_batch_window_ms: Option<u64>,
+    pub wake_diff_enabled: Option<bool>,
+    pub delivery_retry_backoff_ms: Option<u64>,
+}
+
+/// Single recorded team member turn with work source, active task, and optional token metrics.
+///
+/// Missing token/context values stay `None` ("unknown") when a backend does not report them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamTurnUsageRecord {
+    pub id: String,
+    pub team_id: String,
+    pub slot_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub work_source: String,
+    pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub started_at: TimestampMs,
+    pub finished_at: TimestampMs,
+}
+
+/// Aggregated usage metrics across a set of turns.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TeamUsageAggregate {
+    pub turns: u64,
+    pub unknown_usage_turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub thought_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_context_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub wakes_by_source: std::collections::BTreeMap<String, u64>,
+}
+
+/// Per-member aggregated usage summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamMemberUsageSummary {
+    pub slot_id: String,
+    pub name: String,
+    pub role: String,
+    pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_context_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    pub totals: TeamUsageAggregate,
+}
+
+/// Per-task aggregated usage summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamTaskUsageSummary {
+    pub task_id: String,
+    pub totals: TeamUsageAggregate,
+}
+
+/// Response for `GET /api/teams/{id}/usage`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamUsageSummaryResponse {
+    pub team_id: String,
+    pub totals: TeamUsageAggregate,
+    pub by_member: Vec<TeamMemberUsageSummary>,
+    pub by_task: Vec<TeamTaskUsageSummary>,
+    pub recent_turns: Vec<TeamTurnUsageRecord>,
 }
 
 /// Type alias for team list responses.
@@ -1297,6 +1471,7 @@ mod tests {
             leader_assistant_id: Some("slot-1".into()),
             created_at: 1700000000000,
             updated_at: 1700001000000,
+            efficiency_settings: None,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert_eq!(json["id"], "team-1");
@@ -1319,6 +1494,7 @@ mod tests {
             leader_assistant_id: None,
             created_at: 1700000000000,
             updated_at: 1700000000000,
+            efficiency_settings: None,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert!(json.get("leader_assistant_id").is_none());
@@ -1469,10 +1645,29 @@ mod tests {
             leader_assistant_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
+            efficiency_settings: None,
         };
         let json = serde_json::to_string(&team).unwrap();
         let parsed: TeamResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, team);
+    }
+
+    #[test]
+    fn team_efficiency_settings_defaults_and_normalization() {
+        let parsed: TeamEfficiencySettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, TeamEfficiencySettings::default());
+        assert_eq!(parsed.idle_notify, IdleNotifyPolicy::Passive);
+        assert!(parsed.team_settled_wake);
+        assert!(parsed.wake_diff_enabled);
+
+        let clamped = TeamEfficiencySettings {
+            background_batch_window_ms: 999_999,
+            delivery_retry_backoff_ms: 999_999,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(clamped.background_batch_window_ms, MAX_BACKGROUND_BATCH_WINDOW_MS);
+        assert_eq!(clamped.delivery_retry_backoff_ms, MAX_DELIVERY_RETRY_BACKOFF_MS);
     }
 
     #[test]

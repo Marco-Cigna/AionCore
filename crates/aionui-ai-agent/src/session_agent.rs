@@ -3699,17 +3699,17 @@ async fn persist_context_usage(
     // The detail line must survive a reload too — the renderer reads `_meta` off
     // the GET /usage snapshot exactly as it does off a live frame. Merged like
     // `size`/`cost`: only replaced when the incoming turn actually reported one.
-    if !breakdown.is_empty() {
-        usage.insert(
-            "_meta".into(),
-            serde_json::json!({
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cached_read_tokens": breakdown.cached_read_tokens,
-                "cached_write_tokens": breakdown.cached_write_tokens,
-                "thought_tokens": breakdown.thought_tokens,
-            }),
-        );
+    if !breakdown.is_empty() || *input_tokens > 0 || *output_tokens > 0 {
+        let mut meta = serde_json::json!({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        });
+        if !breakdown.is_empty() {
+            meta["cached_read_tokens"] = serde_json::json!(breakdown.cached_read_tokens);
+            meta["cached_write_tokens"] = serde_json::json!(breakdown.cached_write_tokens);
+            meta["thought_tokens"] = serde_json::json!(breakdown.thought_tokens);
+        }
+        usage.insert("_meta".into(), meta);
     }
     let json = match serde_json::to_string(&usage) {
         Ok(j) => j,

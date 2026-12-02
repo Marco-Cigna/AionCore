@@ -290,6 +290,8 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             turn_id: "turn-test".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -318,6 +320,8 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id: "turn-recorded".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            error_message: None,
+            usage: None,
         })
     }
 }
@@ -2848,6 +2852,7 @@ async fn renew_active_lease_allows_empty_team_without_unrelated_lease() {
             updated_at: aionui_common::now_ms(),
             project_id: None,
             folder_id: None,
+            efficiency_settings: None,
         })
         .await
         .expect("insert empty team");
@@ -8488,6 +8493,7 @@ fn activity_team_row(id: &str, user_id: &str) -> aionui_db::models::TeamRow {
         updated_at: aionui_common::now_ms(),
         project_id: None,
         folder_id: None,
+        efficiency_settings: None,
     }
 }
 
