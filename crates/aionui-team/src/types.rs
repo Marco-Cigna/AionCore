@@ -2,6 +2,7 @@ use std::fmt;
 
 use aionui_api_types::{
     TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamEfficiencySettings, TeamResponse,
+    TeamTaskClass, TeamTaskContract, TeamTaskKind,
 };
 use aionui_common::TimestampMs;
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,18 @@ pub struct TeamTask {
     pub blocks: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TeamTaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_class: Option<TeamTaskClass>,
+    #[serde(default)]
+    pub requires_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<TeamTaskContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_path: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -359,6 +372,13 @@ impl TeamTask {
         let blocked_by: Vec<String> = serde_json::from_str(&row.blocked_by)?;
         let blocks: Vec<String> = serde_json::from_str(&row.blocks)?;
         let metadata: Option<serde_json::Value> = row.metadata.as_deref().map(serde_json::from_str).transpose()?;
+        let kind = row.kind.as_deref().and_then(TeamTaskKind::parse);
+        let task_class = row.task_class.as_deref().and_then(TeamTaskClass::parse);
+        let contract: Option<TeamTaskContract> = row
+            .contract
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| serde_json::from_str(raw).ok());
         Ok(Self {
             id: row.id.clone(),
             team_id: row.team_id.clone(),
@@ -369,6 +389,12 @@ impl TeamTask {
             blocked_by,
             blocks,
             metadata,
+            kind,
+            task_class,
+            requires_review: row.requires_review,
+            exclusive_resource: row.exclusive_resource.clone(),
+            contract,
+            result_path: row.result_path.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -851,6 +877,12 @@ mod tests {
             blocked_by: r#"["tk0"]"#.into(),
             blocks: r#"["tk2"]"#.into(),
             metadata: Some(r#"{"priority":"high"}"#.into()),
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 1000,
             updated_at: 2000,
         };
@@ -873,6 +905,12 @@ mod tests {
             blocked_by: "[]".into(),
             blocks: "[]".into(),
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -895,6 +933,12 @@ mod tests {
             blocked_by: "[]".into(),
             blocks: "[]".into(),
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -914,6 +958,12 @@ mod tests {
             blocked_by: "not-json".into(),
             blocks: "[]".into(),
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 0,
             updated_at: 0,
         };

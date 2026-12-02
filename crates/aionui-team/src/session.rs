@@ -34,10 +34,11 @@ use crate::ports::{
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
 use crate::prompts::{
-    WakeTaskBoardSnapshot, build_lead_prompt_for_transport, build_teammate_prompt_for_transport,
-    build_wake_payload_with_diff,
+    WakePromptExtras, WakeTaskBoardSnapshot, build_lead_prompt_for_transport, build_teammate_prompt_for_transport,
+    build_wake_payload_with_extras,
 };
 use crate::provisioning::PersistSpawnedAgentRequest;
+use crate::resource_lock::TeamResourceLocks;
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
 use crate::task_board::TaskBoard;
@@ -148,6 +149,16 @@ pub struct TeamSession {
     prompt_dump: TeamPromptDumpConfig,
     /// Per-slot last rendered task-board snapshot used to compute wake diffs (Phase 1.5).
     last_wake_board_snapshots: DashMap<String, WakeTaskBoardSnapshot>,
+    /// Named exclusive locks for shared build/test/DB resources (Phase 3.4).
+    resource_locks: Arc<TeamResourceLocks>,
+    /// Per-worker task-session fingerprint `(task_id, backend, model)` for task-scoped sessions (Phase 2.1).
+    task_session_fingerprints: DashMap<String, (String, String, String)>,
+    /// One-shot `state.md` handoff summary injected into a slot's next wake after rotation/switch (Phase 2.2/7.3).
+    pending_handoff_state: DashMap<String, String>,
+    /// Timestamp (ms) when a worker slot became idle, for elastic idle sleep (Phase 4.3).
+    last_idle_at: DashMap<String, i64>,
+    /// Dedup guard so concurrent context-budget triggers don't double-rotate a slot.
+    auto_handoff_in_flight: DashMap<String, bool>,
     /// Set after the session lifecycle performs its system recovery mailbox scan.
     /// Written by `try_start_recovery_drain` and read by later scan attempts so
     /// ordinary event-loop notifications cannot repeatedly create recovery runs.
@@ -268,6 +279,11 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             last_wake_board_snapshots: DashMap::new(),
+            resource_locks: Arc::new(TeamResourceLocks::new()),
+            task_session_fingerprints: DashMap::new(),
+            pending_handoff_state: DashMap::new(),
+            last_idle_at: DashMap::new(),
+            auto_handoff_in_flight: DashMap::new(),
             recovery_scan_completed: AtomicBool::new(false),
         })
     }
@@ -443,10 +459,10 @@ impl TeamSession {
                     .into_iter()
                     .map(|member| member.slot_id)
                     .collect();
-                let active_task_id = tasks
+                let active_task = tasks
                     .iter()
-                    .find(|task| task.status == TaskStatus::InProgress && task.owner.as_deref() == Some(slot_id))
-                    .map(|task| task.id.clone());
+                    .find(|task| task.status == TaskStatus::InProgress && task.owner.as_deref() == Some(slot_id));
+                let active_task_id = active_task.map(|task| task.id.clone());
                 let (first_message, needs_role_prompt) = if batch.is_command {
                     // ELECTRON-3RN: a recognized slash command turn is sent bare —
                     // the turn's first content block is the raw command so the
@@ -463,20 +479,50 @@ impl TeamSession {
                     (command, false)
                 } else {
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
-                    let wake_diff_enabled = self.scheduler.efficiency_settings().wake_diff_enabled;
+                    let eff_settings = self.scheduler.efficiency_settings();
+                    let wake_diff_enabled = eff_settings.wake_diff_enabled;
                     let prev_snapshot = if needs_role_prompt {
                         self.last_wake_board_snapshots.remove(slot_id);
                         None
                     } else {
                         self.last_wake_board_snapshots.get(slot_id).map(|entry| entry.clone())
                     };
-                    let (wake_body, next_snapshot) = build_wake_payload_with_diff(
+                    let handoff_state_md = self.take_pending_handoff_state(slot_id);
+                    let role_template_prompt = if agent.role == TeammateRole::Teammate {
+                        let matched_template = active_task
+                            .and_then(|t| crate::dispatcher::resolve_template_for_kind(&eff_settings, t.kind))
+                            .or_else(|| {
+                                let name_lower = agent.name.to_ascii_lowercase();
+                                eff_settings.role_templates.iter().find(|tpl| {
+                                    tpl.name.to_ascii_lowercase() == name_lower || tpl.kind.as_str() == name_lower
+                                })
+                            });
+                        matched_template.and_then(|tpl| {
+                            let mut parts = Vec::new();
+                            if !tpl.prompt.trim().is_empty() {
+                                parts.push(tpl.prompt.trim().to_owned());
+                            }
+                            if !tpl.rules.trim().is_empty() {
+                                parts.push(format!("Rules:\n{}", tpl.rules.trim()));
+                            }
+                            (!parts.is_empty()).then(|| parts.join("\n\n"))
+                        })
+                    } else {
+                        None
+                    };
+                    let extras = WakePromptExtras {
+                        handoff_state_md: handoff_state_md.as_deref(),
+                        role_template_prompt: role_template_prompt.as_deref(),
+                        active_task,
+                    };
+                    let (wake_body, next_snapshot) = build_wake_payload_with_extras(
                         &agent,
                         &tasks,
                         &claimed_unread,
                         &current_slot_ids,
                         prev_snapshot.as_ref(),
                         wake_diff_enabled,
+                        &extras,
                     );
                     self.last_wake_board_snapshots.insert(slot_id.to_owned(), next_snapshot);
                     let first_message = if needs_role_prompt {
@@ -1871,6 +1917,130 @@ impl TeamSession {
         self.scheduler.update_agent_model(slot_id, model).await
     }
 
+    pub async fn update_agent_backend_and_model(
+        &self,
+        slot_id: &str,
+        backend: &str,
+        model: &str,
+    ) -> Result<(), TeamError> {
+        self.scheduler
+            .update_agent_backend_and_model(slot_id, backend, model)
+            .await
+    }
+
+    pub fn team_workspace(&self) -> &str {
+        &self.team.workspace
+    }
+
+    pub fn resource_locks(&self) -> &Arc<TeamResourceLocks> {
+        &self.resource_locks
+    }
+
+    pub fn set_pending_handoff_state(&self, slot_id: &str, markdown: String) {
+        self.pending_handoff_state.insert(slot_id.to_owned(), markdown);
+    }
+
+    pub fn take_pending_handoff_state(&self, slot_id: &str) -> Option<String> {
+        self.pending_handoff_state.remove(slot_id).map(|(_, v)| v)
+    }
+
+    /// Records the current `(task_id, backend, model)` for a non-Lead worker.
+    /// Returns `true` if the worker previously ran a different task and should
+    /// rotate to a clean context before executing this new task (Phase 2.1).
+    pub fn check_and_update_task_session_fingerprint(
+        &self,
+        slot_id: &str,
+        task_id: &str,
+        backend: &str,
+        model: &str,
+    ) -> bool {
+        let next = (task_id.to_owned(), backend.to_owned(), model.to_owned());
+        if let Some(prev) = self.task_session_fingerprints.insert(slot_id.to_owned(), next.clone()) {
+            prev != next
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_task_session_fingerprint(&self, slot_id: &str) {
+        self.task_session_fingerprints.remove(slot_id);
+    }
+
+    pub fn record_slot_idle_now(&self, slot_id: &str) {
+        self.last_idle_at.insert(slot_id.to_owned(), aionui_common::now_ms());
+    }
+
+    pub fn clear_slot_idle(&self, slot_id: &str) {
+        self.last_idle_at.remove(slot_id);
+    }
+
+    pub fn idle_slots_exceeding(&self, timeout_secs: u64) -> Vec<String> {
+        if timeout_secs == 0 {
+            return Vec::new();
+        }
+        let cutoff = aionui_common::now_ms().saturating_sub((timeout_secs * 1000) as i64);
+        self.last_idle_at
+            .iter()
+            .filter(|entry| *entry.value() <= cutoff)
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    pub fn try_claim_auto_handoff(&self, slot_id: &str) -> bool {
+        self.auto_handoff_in_flight.insert(slot_id.to_owned(), true).is_none()
+    }
+
+    pub fn release_auto_handoff(&self, slot_id: &str) {
+        self.auto_handoff_in_flight.remove(slot_id);
+    }
+
+    pub(crate) fn service_upgrade(&self) -> Option<Arc<TeamSessionService>> {
+        self.service.upgrade()
+    }
+
+    /// Project a plain system divider message into a slot's conversation timeline
+    /// (used by Lead provider switching and context handoff rotation).
+    pub(crate) async fn project_team_system_divider(&self, slot_id: &str, message: String) -> Result<(), TeamError> {
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
+        projection
+            .project(TeamProjectionRequest::team_system_visible(
+                &self.user_id,
+                &self.team.id,
+                slot_id,
+                &agent.conversation_id,
+                message,
+                generate_id(),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Delivers a `team_run_check` completion report to the calling slot's
+    /// mailbox and wakes ONLY that slot (Phase 3.3).
+    pub(crate) async fn enqueue_check_completion(
+        &self,
+        slot_id: &str,
+        content: &str,
+        summary: &str,
+    ) -> Result<(), TeamError> {
+        self.ensure_member_runtime_lazy(slot_id, false).await?;
+        let msg = self
+            .mailbox
+            .write(
+                &self.team.id,
+                slot_id,
+                "system",
+                MailboxMessageType::Message,
+                content,
+                Some(summary),
+            )
+            .await?;
+        self.enqueue_system_work(slot_id, WorkSource::RecoveryDrain, Some(msg.id), None)
+            .await?;
+        Ok(())
+    }
+
     /// Spawn a new teammate at the Lead's request (backing of `team_spawn_agent`).
     ///
     /// Validation chain mirrors the assistant-first team contract:
@@ -2027,10 +2197,18 @@ impl TeamSession {
         user_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
+        mcp_allowlist: Option<&[String]>,
     ) -> Result<Option<String>, TeamError> {
         service
             .provisioner()
-            .attach_agent_process(user_id, agent, mcp_stdio_cfg, task_manager, kill_existing)
+            .attach_agent_process_with_allowlist(
+                user_id,
+                agent,
+                mcp_stdio_cfg,
+                task_manager,
+                kill_existing,
+                mcp_allowlist,
+            )
             .await
     }
 
@@ -2348,6 +2526,18 @@ async fn attach_member_runtime_inner(
         "team member runtime attach started"
     );
 
+    let mcp_allowlist: Option<Vec<String>> = if agent.role == TeammateRole::Teammate {
+        let eff = session.efficiency_settings();
+        let name_lower = agent.name.to_ascii_lowercase();
+        eff.role_templates
+            .iter()
+            .find(|tpl| tpl.name.to_ascii_lowercase() == name_lower || tpl.kind.as_str() == name_lower)
+            .filter(|tpl| !tpl.mcp_allowlist.is_empty())
+            .map(|tpl| tpl.mcp_allowlist.clone())
+    } else {
+        None
+    };
+
     let attach_result = TeamSession::attach_spawned_agent_process(
         &service,
         &agent,
@@ -2355,6 +2545,7 @@ async fn attach_member_runtime_inner(
         &user_id,
         &task_manager,
         kill_existing,
+        mcp_allowlist.as_deref(),
     )
     .await;
     let mcp_fingerprint = attach_result.as_ref().ok().and_then(|value| value.clone());

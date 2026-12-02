@@ -22,7 +22,7 @@ use super::protocol::{
     read_request, write_response,
 };
 use super::tools::{
-    ClearAgentContextInput, InterruptAgentInput, ReadMessagesInput, RenameAgentInput, SendMessageInput,
+    ClearAgentContextInput, InterruptAgentInput, ReadMessagesInput, RenameAgentInput, RunCheckInput, SendMessageInput,
     ShutdownAgentInput, SpawnAgentInput, TaskCreateInput, TaskListInput, TaskListStatusInput, TaskUpdateInput,
 };
 
@@ -540,6 +540,7 @@ pub(crate) async fn dispatch_tool(
         }
         "team_list_assistants" => exec_list_assistants(arguments, service, team_id).await,
         "team_describe_assistant" => exec_describe_assistant(arguments, service, team_id).await,
+        "team_run_check" => exec_run_check(arguments, service, team_id, caller_slot_id).await,
         _ => Err(ToolCallError::from_message(format!("Unknown tool: {tool_name}"))),
     }
 }
@@ -946,13 +947,27 @@ fn agent_json(agent: &TeamAgent) -> Value {
 }
 
 fn task_json(task: &TeamTask) -> Value {
-    json!({
+    let mut obj = json!({
         "task_id": task.id,
         "subject": task.subject,
         "status": task.status,
         "owner": task.owner,
         "blocked_by": task.blocked_by,
-    })
+        "requires_review": task.requires_review,
+    });
+    if let Some(kind) = task.kind {
+        obj["kind"] = json!(kind);
+    }
+    if let Some(class) = task.task_class {
+        obj["task_class"] = json!(class);
+    }
+    if let Some(ref resource) = task.exclusive_resource {
+        obj["exclusive_resource"] = json!(resource);
+    }
+    if let Some(ref result_path) = task.result_path {
+        obj["result_path"] = json!(result_path);
+    }
+    obj
 }
 
 const MAX_TASK_LIST_LIMIT: usize = 200;
@@ -1165,6 +1180,35 @@ async fn maybe_notify_task_owner(
     }
 }
 
+async fn exec_run_check(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+) -> Result<String, ToolCallError> {
+    let input: RunCheckInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    if input.command.trim().is_empty() {
+        return Err(ToolCallError::from_message("Invalid params: command must not be empty"));
+    }
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let started = service
+        .run_team_check(
+            team_id,
+            caller_slot_id,
+            input.command,
+            input.cwd,
+            input.exclusive_resource,
+            input.timeout_secs,
+            input.tail_lines,
+        )
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+    json_text(&started)
+}
+
 async fn exec_task_create(
     args: &Value,
     scheduler: &TeammateManager,
@@ -1175,12 +1219,23 @@ async fn exec_task_create(
     let input: TaskCreateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
 
+    let options = crate::task_board::TaskCreateOptions {
+        kind: input.kind,
+        task_class: input.task_class,
+        requires_review: input.requires_review.unwrap_or(false),
+        exclusive_resource: input.exclusive_resource,
+        contract: input.contract,
+        metadata: None,
+        result_path: None,
+    };
+
     let task = scheduler
-        .create_task(
+        .create_task_with_options(
             &input.subject,
             input.description.as_deref(),
             input.owner.as_deref(),
             &input.blocked_by.unwrap_or_default(),
+            options,
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
@@ -1190,6 +1245,12 @@ async fn exec_task_create(
     // Assigning a task to a teammate notifies and wakes it (gated: skips blocked
     // tasks, which wake later via the upstream-completion unblock path).
     maybe_notify_task_owner(scheduler, service, team_id, caller_slot_id, &task, "create").await;
+
+    if task.owner.is_none()
+        && let Some(svc) = service.upgrade()
+    {
+        let _ = svc.try_auto_dispatch_team(team_id).await;
+    }
 
     json_text(&json!({ "status": "ok", "task": task_json(&task) }))
 }
@@ -1207,14 +1268,30 @@ async fn exec_task_update(
     let reassigned = input.owner.is_some();
     let completed = input.status.as_deref() == Some("completed");
 
+    let mut result_path_override = None;
+    if let Some(ref markdown) = input.result_markdown
+        && let Some(svc) = service.upgrade()
+        && let Ok(rel_path) = svc.write_task_result(team_id, &input.task_id, markdown).await
+    {
+        result_path_override = Some(rel_path);
+    }
+
+    let update = crate::task_board::TaskUpdate {
+        status: input.status.as_deref().and_then(TaskStatus::parse),
+        description: input.description,
+        owner: input.owner,
+        blocked_by: input.blocked_by,
+        kind: input.kind,
+        task_class: input.task_class,
+        requires_review: input.requires_review,
+        exclusive_resource: input.exclusive_resource,
+        contract: input.contract,
+        result_path: result_path_override,
+        ..Default::default()
+    };
+
     let task = scheduler
-        .update_task(
-            &input.task_id,
-            input.status.as_deref(),
-            input.description,
-            input.owner,
-            input.blocked_by,
-        )
+        .update_task_with_update(&input.task_id, &update)
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
 
@@ -1223,6 +1300,48 @@ async fn exec_task_update(
     // A (re)assignment to a teammate notifies the new owner.
     if reassigned {
         maybe_notify_task_owner(scheduler, service, team_id, caller_slot_id, &task, "reassign").await;
+    }
+
+    // Phase 3.1: when a task requiring review completes, automatically spawn a
+    // linked review task so a reviewer slot (distinct from the author) can inspect it.
+    let mut review_task_id = None;
+    if completed && task.requires_review && task.kind != Some(aionui_api_types::TeamTaskKind::Review) {
+        let mut review_contract = aionui_api_types::TeamTaskContract {
+            objective: Some(format!("Review completed task `{}`: {}", task.id, task.subject)),
+            acceptance_criteria: vec![
+                "Verify diff/changes meet the original task contract".to_owned(),
+                "Write concise findings and approval/revisions to result.md".to_owned(),
+            ],
+            ..Default::default()
+        };
+        if let Some(ref rp) = task.result_path {
+            review_contract.interfaces.push(rp.clone());
+        }
+        let review_meta = json!({
+            "reviewed_task_id": task.id,
+            "author_slot_id": task.owner.as_deref().unwrap_or(caller_slot_id),
+        });
+        let review_opts = crate::task_board::TaskCreateOptions {
+            kind: Some(aionui_api_types::TeamTaskKind::Review),
+            task_class: Some(aionui_api_types::TeamTaskClass::Standard),
+            requires_review: false,
+            exclusive_resource: None,
+            contract: Some(review_contract),
+            metadata: Some(review_meta),
+            result_path: None,
+        };
+        if let Ok(review_task) = scheduler
+            .create_task_with_options(
+                &format!("Review: {}", task.subject),
+                Some(&format!("Independent review for completed task `{}`.", task.id)),
+                None,
+                &[],
+                review_opts,
+            )
+            .await
+        {
+            review_task_id = Some(review_task.id);
+        }
     }
 
     // Completing a task can unblock downstream tasks; wake each downstream owner
@@ -1236,7 +1355,16 @@ async fn exec_task_update(
         }
     }
 
-    json_text(&json!({ "status": "ok", "task": task_json(&task) }))
+    // Trigger DAG auto-dispatch for any newly ready/unassigned tasks (including review).
+    if completed && let Some(svc) = service.upgrade() {
+        let _ = svc.try_auto_dispatch_team(team_id).await;
+    }
+
+    let mut payload = json!({ "status": "ok", "task": task_json(&task) });
+    if let Some(rid) = review_task_id {
+        payload["review_task_id"] = json!(rid);
+    }
+    json_text(&payload)
 }
 
 async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<String, ToolCallError> {
@@ -1265,6 +1393,11 @@ async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<Str
                 "owner": t.owner,
                 "blocked_by": t.blocked_by,
                 "blocks": t.blocks,
+                "kind": t.kind,
+                "task_class": t.task_class,
+                "requires_review": t.requires_review,
+                "exclusive_resource": t.exclusive_resource,
+                "result_path": t.result_path,
             })
         })
         .collect();
@@ -1606,6 +1739,12 @@ mod tests {
             blocked_by,
             blocks: vec![],
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 1,
             updated_at: 1,
         }

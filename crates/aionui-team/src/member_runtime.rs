@@ -180,6 +180,23 @@ impl MemberRuntimeRegistry {
         }
     }
 
+    /// Transition a `Ready` or `Failed` member back to dormant (`Absent`) so
+    /// the next message or task dispatch lazily re-attaches it (Phase 4.3).
+    pub(crate) fn mark_dormant(&self, agent_id: &str) -> bool {
+        let mut entries = self.lock_entries();
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        match entries.get(agent_id) {
+            Some(MemberRuntimeEntry::Ready | MemberRuntimeEntry::Failed { .. }) => {
+                entries.remove(agent_id);
+                true
+            }
+            None => true,
+            Some(MemberRuntimeEntry::Attaching { .. } | MemberRuntimeEntry::Removing { .. }) => false,
+        }
+    }
+
     pub(crate) fn reserve_attach(&self, agent_id: &str, retry_failed: bool) -> ReserveAttach {
         let mut entries = self.lock_entries();
         if self.stopped.load(Ordering::Acquire) {

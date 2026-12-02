@@ -112,6 +112,15 @@ pub fn build_teammate_prompt_for_transport(
 
 pub use wake_summary::{WakeTaskBoardSnapshot, WakeTaskRowSnapshot};
 
+/// Extra per-turn structured context injected into a wake payload after the
+/// stable member identity prefix.
+#[derive(Debug, Clone, Default)]
+pub struct WakePromptExtras<'a> {
+    pub handoff_state_md: Option<&'a str>,
+    pub role_template_prompt: Option<&'a str>,
+    pub active_task: Option<&'a TeamTask>,
+}
+
 pub fn build_wake_payload(
     agent: &TeamAgent,
     tasks: &[TeamTask],
@@ -132,6 +141,29 @@ pub fn build_wake_payload_with_diff(
     previous_snapshot: Option<&WakeTaskBoardSnapshot>,
     wake_diff_enabled: bool,
 ) -> (String, WakeTaskBoardSnapshot) {
+    build_wake_payload_with_extras(
+        agent,
+        tasks,
+        unread_messages,
+        current_slot_ids,
+        previous_snapshot,
+        wake_diff_enabled,
+        &WakePromptExtras::default(),
+    )
+}
+
+/// Extended wake payload builder that also injects optional role-template
+/// guidance, one-shot handoff `state.md` content, and the active task's
+/// structured contract and `result.md` path.
+pub fn build_wake_payload_with_extras(
+    agent: &TeamAgent,
+    tasks: &[TeamTask],
+    unread_messages: &[MailboxMessage],
+    current_slot_ids: &HashSet<String>,
+    previous_snapshot: Option<&WakeTaskBoardSnapshot>,
+    wake_diff_enabled: bool,
+    extras: &WakePromptExtras<'_>,
+) -> (String, WakeTaskBoardSnapshot) {
     let mut payload = String::with_capacity(2048);
 
     // Stable prefix first so cached prompt prefixes stay valid across wakes.
@@ -139,6 +171,70 @@ pub fn build_wake_payload_with_diff(
         "You are **{}** (role: {}). Proceed with your work.\n\n",
         agent.name, agent.role,
     ));
+
+    if let Some(role_prompt) = extras
+        .role_template_prompt
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        payload.push_str("## Role Template Guidance\n\n");
+        payload.push_str(role_prompt);
+        payload.push_str("\n\n");
+    }
+
+    if let Some(handoff_md) = extras.handoff_state_md.map(str::trim).filter(|value| !value.is_empty()) {
+        payload.push_str("## Handoff State (`state.md`)\n\n");
+        payload.push_str(handoff_md);
+        payload.push_str("\n\n");
+    }
+
+    if let Some(task) = extras.active_task
+        && (task.contract.is_some() || task.result_path.is_some() || task.kind.is_some())
+    {
+        payload.push_str(&format!(
+            "## Active Task Contract (`{}`: {})\n\n",
+            task.id, task.subject
+        ));
+        if let Some(kind) = task.kind {
+            payload.push_str(&format!("- Kind: `{kind:?}`\n"));
+        }
+        if let Some(class) = task.task_class {
+            payload.push_str(&format!("- Class: `{class:?}`\n"));
+        }
+        if let Some(ref resource) = task.exclusive_resource {
+            payload.push_str(&format!("- Exclusive resource: `{resource}`\n"));
+        }
+        if let Some(ref result_path) = task.result_path {
+            payload.push_str(&format!("- Write detailed result to: `{result_path}`\n"));
+        }
+        if let Some(ref contract) = task.contract {
+            if let Some(ref objective) = contract.objective {
+                payload.push_str(&format!("- Objective: {objective}\n"));
+            }
+            if !contract.owned_paths.is_empty() {
+                payload.push_str(&format!("- Owned paths: {}\n", contract.owned_paths.join(", ")));
+            }
+            if !contract.do_not_touch.is_empty() {
+                payload.push_str(&format!("- Do not touch: {}\n", contract.do_not_touch.join(", ")));
+            }
+            if !contract.interfaces.is_empty() {
+                payload.push_str(&format!("- Interfaces: {}\n", contract.interfaces.join(", ")));
+            }
+            if !contract.acceptance_criteria.is_empty() {
+                payload.push_str("- Acceptance criteria:\n");
+                for item in &contract.acceptance_criteria {
+                    payload.push_str(&format!("  - {item}\n"));
+                }
+            }
+            if !contract.required_checks.is_empty() {
+                payload.push_str(&format!("- Required checks: {}\n", contract.required_checks.join("; ")));
+            }
+            if let Some(ref handoff) = contract.expected_handoff {
+                payload.push_str(&format!("- Expected handoff: {handoff}\n"));
+            }
+        }
+        payload.push('\n');
+    }
 
     if !unread_messages.is_empty() {
         payload.push_str("## New Messages\n\n");
@@ -219,6 +315,12 @@ mod tests {
             blocked_by: vec![],
             blocks: vec![],
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 0,
             updated_at: 0,
         }

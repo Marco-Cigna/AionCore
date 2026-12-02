@@ -72,6 +72,7 @@ pub enum TeamToolName {
     TeamTaskCreate,
     TeamTaskUpdate,
     TeamTaskList,
+    TeamRunCheck,
     TeamListAssistants,
     TeamDescribeAssistant,
     TeamSpawnAgent,
@@ -90,6 +91,7 @@ impl TeamToolName {
             Self::TeamTaskCreate => "team_task_create",
             Self::TeamTaskUpdate => "team_task_update",
             Self::TeamTaskList => "team_task_list",
+            Self::TeamRunCheck => "team_run_check",
             Self::TeamListAssistants => "team_list_assistants",
             Self::TeamDescribeAssistant => "team_describe_assistant",
             Self::TeamSpawnAgent => "team_spawn_agent",
@@ -108,6 +110,7 @@ impl TeamToolName {
             "team_task_create" => Self::TeamTaskCreate,
             "team_task_update" => Self::TeamTaskUpdate,
             "team_task_list" => Self::TeamTaskList,
+            "team_run_check" => Self::TeamRunCheck,
             "team_list_assistants" => Self::TeamListAssistants,
             "team_describe_assistant" => Self::TeamDescribeAssistant,
             "team_spawn_agent" => Self::TeamSpawnAgent,
@@ -390,21 +393,38 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         TeamToolSpec {
             name: TeamToolName::TeamTaskCreate,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "Create a new task on the team task board.",
+            description: "Create a new task on the team task board. Omit owner to auto-dispatch to the next free worker.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "subject": { "type": "string", "description": "Task subject" },
                     "description": { "type": "string", "description": "Task description" },
-                    "owner": { "type": "string", "description": "Owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" }
+                    "owner": { "type": "string", "description": "Owning agent slotId (omit for generalist worker pool)" },
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" },
+                    "kind": { "type": "string", "enum": ["implement", "test", "fix", "research", "review", "release"], "description": "Task kind selecting role template" },
+                    "task_class": { "type": "string", "enum": ["mechanical", "standard", "complex"], "description": "Difficulty class for model/effort routing" },
+                    "requires_review": { "type": "boolean", "description": "When true, completing the task triggers an independent review gate" },
+                    "exclusive_resource": { "type": "string", "description": "Optional team-level exclusive resource lock name (e.g. gradle, game-client)" },
+                    "contract": {
+                        "type": "object",
+                        "description": "Structured task contract rendered into the worker's session prefix",
+                        "properties": {
+                            "objective": { "type": "string" },
+                            "owned_paths": { "type": "array", "items": { "type": "string" } },
+                            "do_not_touch": { "type": "array", "items": { "type": "string" } },
+                            "interfaces": { "type": "array", "items": { "type": "string" } },
+                            "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
+                            "required_checks": { "type": "array", "items": { "type": "string" } },
+                            "expected_handoff": { "type": "string" }
+                        }
+                    }
                 },
                 "required": ["subject"]
             }),
             cli_command: &["task", "create"],
             when: "Create task",
-            input_summary: "subject, optional owner/deps",
+            input_summary: "subject, optional kind/class/owner/deps/contract",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskUpdate,
@@ -418,13 +438,19 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "New status" },
                     "description": { "type": "string", "description": "New description" },
                     "owner": { "type": "string", "description": "New owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" }
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" },
+                    "kind": { "type": "string", "enum": ["implement", "test", "fix", "research", "review", "release"] },
+                    "task_class": { "type": "string", "enum": ["mechanical", "standard", "complex"] },
+                    "requires_review": { "type": "boolean" },
+                    "exclusive_resource": { "type": "string" },
+                    "contract": { "type": "object" },
+                    "result_markdown": { "type": "string", "description": "Optional full result.md content saved under .aionui-team/<team>/tasks/<id>/result.md" }
                 },
                 "required": ["task_id"]
             }),
             cli_command: &["task", "update"],
             when: "Update task",
-            input_summary: "task_id, optional status/owner/deps",
+            input_summary: "task_id, optional status/owner/deps/result_markdown",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskList,
@@ -469,6 +495,27 @@ fn tool_specs() -> Vec<TeamToolSpec> {
             cli_command: &["task", "list"],
             when: "List tasks",
             input_summary: "owner, status, include_deleted, limit",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamRunCheck,
+            permission: TeamToolPermission::AnyTeamAgent,
+            description: "Run a build, test, or check command asynchronously in the background without polling. End your turn after calling this; the runtime wakes you once on exit with the exit code, full log path, and bounded output tail.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run (e.g. cargo test -p aionui-team)" },
+                    "cwd": { "type": "string", "description": "Optional working directory (defaults to team workspace)" },
+                    "label": { "type": "string", "description": "Short label identifying this check" },
+                    "tail_lines": { "type": "integer", "minimum": 10, "maximum": 500, "description": "Number of trailing log lines returned on exit (default 80)" },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to allow the command to run (default 600)" },
+                    "exclusive_resource": { "type": "string", "description": "Optional shared resource lock name to acquire before running (e.g. gradle, game-client)" }
+                },
+                "required": ["command"]
+            }),
+            cli_command: &["run-check"],
+            when: "Run build/test in background",
+            input_summary: "command, optional cwd/label/tail_lines/exclusive_resource",
         },
         TeamToolSpec {
             name: TeamToolName::TeamListAssistants,
@@ -578,7 +625,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 13);
+        assert_eq!(descriptors.len(), 14);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -608,6 +655,7 @@ mod tests {
             ("team_task_create", vec!["task", "create"]),
             ("team_task_update", vec!["task", "update"]),
             ("team_task_list", vec!["task", "list"]),
+            ("team_run_check", vec!["run-check"]),
             ("team_list_assistants", vec!["list-assistants"]),
             ("team_describe_assistant", vec!["describe-assistant"]),
             ("team_spawn_agent", vec!["spawn-agent"]),

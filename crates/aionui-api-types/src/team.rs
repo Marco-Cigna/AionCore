@@ -621,6 +621,14 @@ pub const MAX_BACKGROUND_BATCH_WINDOW_MS: u64 = 30_000;
 pub const DEFAULT_DELIVERY_RETRY_BACKOFF_MS: u64 = 2_000;
 /// Maximum allowed initial backoff (ms) for delivery retries.
 pub const MAX_DELIVERY_RETRY_BACKOFF_MS: u64 = 30_000;
+/// Default context budget percentage of model window before handoff rotation.
+pub const DEFAULT_CONTEXT_BUDGET_PERCENT: u8 = 50;
+/// Default hard context token ceiling before handoff rotation.
+pub const DEFAULT_CONTEXT_BUDGET_MAX_TOKENS: u64 = 120_000;
+/// Default worker slot concurrency cap.
+pub const DEFAULT_MAX_WORKERS: u32 = 2;
+/// Default idle timeout (seconds) before elastic worker pool puts an idle worker to sleep.
+pub const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 300;
 
 fn default_true() -> bool {
     true
@@ -632,6 +640,130 @@ fn default_background_batch_window_ms() -> u64 {
 
 fn default_delivery_retry_backoff_ms() -> u64 {
     DEFAULT_DELIVERY_RETRY_BACKOFF_MS
+}
+
+fn default_context_budget_percent() -> u8 {
+    DEFAULT_CONTEXT_BUDGET_PERCENT
+}
+
+fn default_context_budget_max_tokens() -> u64 {
+    DEFAULT_CONTEXT_BUDGET_MAX_TOKENS
+}
+
+fn default_max_workers() -> u32 {
+    DEFAULT_MAX_WORKERS
+}
+
+fn default_worker_idle_timeout_secs() -> u64 {
+    DEFAULT_WORKER_IDLE_TIMEOUT_SECS
+}
+
+/// Kind of task on the board, selecting the role template (Phase 3.0).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamTaskKind {
+    Implement,
+    Test,
+    Fix,
+    Research,
+    Review,
+    Release,
+}
+
+impl TeamTaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Implement => "implement",
+            Self::Test => "test",
+            Self::Fix => "fix",
+            Self::Research => "research",
+            Self::Review => "review",
+            Self::Release => "release",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "implement" => Some(Self::Implement),
+            "test" => Some(Self::Test),
+            "fix" => Some(Self::Fix),
+            "research" => Some(Self::Research),
+            "review" => Some(Self::Review),
+            "release" => Some(Self::Release),
+            _ => None,
+        }
+    }
+}
+
+/// Complexity/routing tier picked by the Lead while planning (Phase 3.2).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamTaskClass {
+    Mechanical,
+    #[default]
+    Standard,
+    Complex,
+}
+
+impl TeamTaskClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mechanical => "mechanical",
+            Self::Standard => "standard",
+            Self::Complex => "complex",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mechanical" => Some(Self::Mechanical),
+            "standard" => Some(Self::Standard),
+            "complex" => Some(Self::Complex),
+            _ => None,
+        }
+    }
+}
+
+/// Structured task contract rendered into a worker's session prefix (Phase 2.4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTaskContract {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub do_not_touch: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_handoff: Option<String>,
+}
+
+/// Role template keyed by task `kind` (Phases 3.0, 3.2, 4.1, 6.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamRoleTemplate {
+    pub kind: TeamTaskKind,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub rules: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// MCP server names/IDs allowed for this role (`aionui-team` is always included).
+    #[serde(default)]
+    pub mcp_allowlist: Vec<String>,
+    /// Model map keyed by `mechanical` / `standard` / `complex` (or `<provider>:<class>`).
+    #[serde(default)]
+    pub models_by_class: std::collections::BTreeMap<String, String>,
+    /// Reasoning effort (`low` | `medium` | `high`; defaults to `medium`, never `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Per-team efficiency controls (stored as JSON in `teams.efficiency_settings`).
@@ -651,6 +783,45 @@ pub struct TeamEfficiencySettings {
     /// Base backoff (ms) before quietly retrying a failed teammate delivery (doubles per attempt).
     #[serde(default = "default_delivery_retry_backoff_ms")]
     pub delivery_retry_backoff_ms: u64,
+    /// Start a fresh backend session when a worker switches to a different task (Phase 2.1).
+    #[serde(default = "default_true")]
+    pub task_scoped_sessions: bool,
+    /// Rotate a member's session via `state.md` when context reaches this % of model window (Phase 2.2).
+    #[serde(default = "default_context_budget_percent")]
+    pub context_budget_percent: u8,
+    /// Hard token ceiling for context rotation (`0` disables the token cap; Phase 2.2).
+    #[serde(default = "default_context_budget_max_tokens")]
+    pub context_budget_max_tokens: u64,
+    /// Automatically perform `state.md` handoff rotation when a member exceeds its context budget.
+    #[serde(default = "default_true")]
+    pub auto_rotate_on_budget: bool,
+    /// Automatically dispatch ready DAG tasks to free workers when blockers complete (Phase 3.1).
+    #[serde(default = "default_true")]
+    pub auto_dispatch: bool,
+    /// Maximum concurrent worker slots running tasks (Phase 3.0 / 4.3).
+    #[serde(default = "default_max_workers")]
+    pub max_workers: u32,
+    /// Put idle worker slots to sleep after N seconds (`0` disables auto-sleep; Phase 4.3).
+    #[serde(default = "default_worker_idle_timeout_secs")]
+    pub worker_idle_timeout_secs: u64,
+    /// Refuse direct user chat messages to non-Lead team members (Phase 6.6).
+    #[serde(default)]
+    pub lead_only_chat: bool,
+    /// Runtime pause brake: when true, no new tasks start (Phase 3.6).
+    #[serde(default)]
+    pub paused: bool,
+    /// Opt-in plan-limit % at which the app automatically pauses the team (Phase 3.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pause_at_limit_percent: Option<u8>,
+    /// Optional fallback Lead provider backend for limit-aware switching (Phase 7.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_lead_backend: Option<String>,
+    /// Optional fallback Lead model for limit-aware switching (Phase 7.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_lead_model: Option<String>,
+    /// Role templates keyed by task `kind` (Phases 3.0, 3.2, 4.1, 6.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_templates: Vec<TeamRoleTemplate>,
 }
 
 impl Default for TeamEfficiencySettings {
@@ -661,16 +832,50 @@ impl Default for TeamEfficiencySettings {
             background_batch_window_ms: DEFAULT_BACKGROUND_BATCH_WINDOW_MS,
             wake_diff_enabled: true,
             delivery_retry_backoff_ms: DEFAULT_DELIVERY_RETRY_BACKOFF_MS,
+            task_scoped_sessions: true,
+            context_budget_percent: DEFAULT_CONTEXT_BUDGET_PERCENT,
+            context_budget_max_tokens: DEFAULT_CONTEXT_BUDGET_MAX_TOKENS,
+            auto_rotate_on_budget: true,
+            auto_dispatch: true,
+            max_workers: DEFAULT_MAX_WORKERS,
+            worker_idle_timeout_secs: DEFAULT_WORKER_IDLE_TIMEOUT_SECS,
+            lead_only_chat: false,
+            paused: false,
+            auto_pause_at_limit_percent: None,
+            fallback_lead_backend: None,
+            fallback_lead_model: None,
+            role_templates: Vec::new(),
         }
     }
 }
 
 impl TeamEfficiencySettings {
-    /// Returns a clamped copy safe for runtime timers.
+    /// Returns a clamped copy safe for runtime timers and limits.
     pub fn normalized(mut self) -> Self {
         self.background_batch_window_ms = self.background_batch_window_ms.min(MAX_BACKGROUND_BATCH_WINDOW_MS);
         self.delivery_retry_backoff_ms = self.delivery_retry_backoff_ms.min(MAX_DELIVERY_RETRY_BACKOFF_MS);
+        self.context_budget_percent = self.context_budget_percent.clamp(10, 95);
+        self.max_workers = self.max_workers.clamp(1, 16);
+        if let Some(pct) = self.auto_pause_at_limit_percent {
+            self.auto_pause_at_limit_percent = Some(pct.clamp(50, 99));
+        }
         self
+    }
+
+    /// Computes the context token threshold at which rotation should fire, if enabled.
+    pub fn context_rotation_threshold(&self, context_window: Option<u64>) -> Option<u64> {
+        if !self.auto_rotate_on_budget {
+            return None;
+        }
+        let ratio_cap = context_window
+            .filter(|&w| w > 0)
+            .map(|w| (u128::from(w) * u128::from(self.context_budget_percent) / 100) as u64);
+        match (ratio_cap, self.context_budget_max_tokens) {
+            (Some(r), 0) => Some(r),
+            (Some(r), max_t) => Some(r.min(max_t)),
+            (None, 0) => None,
+            (None, max_t) => Some(max_t),
+        }
     }
 }
 
@@ -682,6 +887,105 @@ pub struct UpdateTeamEfficiencySettingsRequest {
     pub background_batch_window_ms: Option<u64>,
     pub wake_diff_enabled: Option<bool>,
     pub delivery_retry_backoff_ms: Option<u64>,
+    pub task_scoped_sessions: Option<bool>,
+    pub context_budget_percent: Option<u8>,
+    pub context_budget_max_tokens: Option<u64>,
+    pub auto_rotate_on_budget: Option<bool>,
+    pub auto_dispatch: Option<bool>,
+    pub max_workers: Option<u32>,
+    pub worker_idle_timeout_secs: Option<u64>,
+    pub lead_only_chat: Option<bool>,
+    pub paused: Option<bool>,
+    pub auto_pause_at_limit_percent: Option<Option<u8>>,
+    pub fallback_lead_backend: Option<Option<String>>,
+    pub fallback_lead_model: Option<Option<String>>,
+    pub role_templates: Option<Vec<TeamRoleTemplate>>,
+}
+
+/// Request for `POST /api/teams/{id}/agents/{slot_id}/handoff` (Phase 2.2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamHandoffRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional explicit handoff summary; when omitted, runtime builds `state.md` from board + results + recent messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub force_now: bool,
+}
+
+/// Response for `POST /api/teams/{id}/agents/{slot_id}/handoff` (Phase 2.2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamHandoffResponse {
+    pub team_id: String,
+    pub slot_id: String,
+    pub state_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_path: Option<String>,
+    pub session_rotated: bool,
+    pub runtime_status: TeamContextResetRuntimeStatus,
+}
+
+/// Request for `POST /api/teams/{id}/lead/switch-provider` (Phase 7.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwitchLeadProviderRequest {
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub force_now: bool,
+}
+
+/// Response for `POST /api/teams/{id}/lead/switch-provider` (Phase 7.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwitchLeadProviderResponse {
+    pub team_id: String,
+    pub lead_slot_id: String,
+    pub previous_backend: String,
+    pub backend: String,
+    pub model: String,
+    pub state_path: String,
+    pub divider_message: String,
+    pub runtime_status: TeamContextResetRuntimeStatus,
+}
+
+/// Response for `POST /api/teams/{id}/pause` and `POST /api/teams/{id}/resume` (Phase 3.6).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamPauseStateResponse {
+    pub team_id: String,
+    pub paused: bool,
+    pub dispatched_tasks: usize,
+}
+
+/// Response for `GET /api/teams/{id}/tasks/{task_id}/result` (Phase 2.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTaskResultResponse {
+    pub team_id: String,
+    pub task_id: String,
+    pub result_path: String,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Active shared-resource lock snapshot (Phase 3.4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamResourceLockStatus {
+    pub resource: String,
+    pub holder_slot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_label: Option<String>,
+    pub acquired_at: TimestampMs,
+}
+
+/// Response for `POST /api/teams/{id}/agents/{slot_id}/sleep` (Phase 4.3 / 6.2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamSleepAgentResponse {
+    pub team_id: String,
+    pub slot_id: String,
+    pub asleep: bool,
 }
 
 /// Single recorded team member turn with work source, active task, and optional token metrics.
@@ -934,6 +1238,18 @@ pub struct TeamTaskResponse {
     pub owner: Option<String>,
     pub blocked_by: Vec<String>,
     pub blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TeamTaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_class: Option<TeamTaskClass>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<TeamTaskContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_path: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -2139,6 +2455,12 @@ mod tests {
             owner: Some("a1".into()),
             blocked_by: vec!["tk0".into()],
             blocks: vec!["tk2".into()],
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 1,
             updated_at: 2,
         };
@@ -2183,6 +2505,12 @@ mod tests {
                 owner: None,
                 blocked_by: vec![],
                 blocks: vec![],
+                kind: None,
+                task_class: None,
+                requires_review: false,
+                exclusive_resource: None,
+                contract: None,
+                result_path: None,
                 created_at: 1,
                 updated_at: 1,
             },

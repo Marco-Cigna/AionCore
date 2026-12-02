@@ -79,6 +79,12 @@ fn make_task(id: &str, team_id: &str, subject: &str) -> TeamTaskRow {
         blocked_by: "[]".into(),
         blocks: "[]".into(),
         metadata: None,
+        kind: None,
+        task_class: None,
+        requires_review: false,
+        exclusive_resource: None,
+        contract: None,
+        result_path: None,
         created_at: now,
         updated_at: now,
     }

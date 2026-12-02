@@ -972,6 +972,49 @@ impl TeamSessionService {
         if let Some(backoff_ms) = req.delivery_retry_backoff_ms {
             settings.delivery_retry_backoff_ms = backoff_ms;
         }
+        if let Some(task_scoped_sessions) = req.task_scoped_sessions {
+            settings.task_scoped_sessions = task_scoped_sessions;
+        }
+        if let Some(context_budget_percent) = req.context_budget_percent {
+            settings.context_budget_percent = context_budget_percent;
+        }
+        if let Some(context_budget_max_tokens) = req.context_budget_max_tokens {
+            settings.context_budget_max_tokens = context_budget_max_tokens;
+        }
+        if let Some(auto_rotate_on_budget) = req.auto_rotate_on_budget {
+            settings.auto_rotate_on_budget = auto_rotate_on_budget;
+        }
+        if let Some(auto_dispatch) = req.auto_dispatch {
+            settings.auto_dispatch = auto_dispatch;
+        }
+        if let Some(max_workers) = req.max_workers {
+            settings.max_workers = max_workers;
+        }
+        if let Some(worker_idle_timeout_secs) = req.worker_idle_timeout_secs {
+            settings.worker_idle_timeout_secs = worker_idle_timeout_secs;
+        }
+        if let Some(lead_only_chat) = req.lead_only_chat {
+            settings.lead_only_chat = lead_only_chat;
+        }
+        if let Some(paused) = req.paused {
+            settings.paused = paused;
+        }
+        if let Some(auto_pause_at_limit_percent) = req.auto_pause_at_limit_percent {
+            settings.auto_pause_at_limit_percent = auto_pause_at_limit_percent;
+        }
+        if let Some(fallback_lead_backend) = req.fallback_lead_backend {
+            settings.fallback_lead_backend = fallback_lead_backend
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(fallback_lead_model) = req.fallback_lead_model {
+            settings.fallback_lead_model = fallback_lead_model
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(role_templates) = req.role_templates {
+            settings.role_templates = role_templates;
+        }
         let settings = settings.normalized();
         let serialized = serde_json::to_string(&settings)?;
         self.repo
@@ -2596,7 +2639,19 @@ impl TeamSessionService {
         content: &str,
         files: Option<Vec<ChatFileRef>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
-        self.load_owned_team(user_id, team_id).await?;
+        let team = self.load_owned_team(user_id, team_id).await?;
+        if team.efficiency_settings.lead_only_chat {
+            let target = team
+                .agents
+                .iter()
+                .find(|a| a.slot_id == slot_id)
+                .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+            if target.role != TeammateRole::Lead {
+                return Err(TeamError::Forbidden(
+                    "Direct messages to workers are disabled in Lead-only chat mode; ask the Lead instead.".into(),
+                ));
+            }
+        }
         self.ensure_session_inner(team_id, Some(user_id)).await?;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
         let session = self.published_session(team_id)?;
@@ -3305,6 +3360,724 @@ impl TeamSessionService {
             .session
             .wake_leader_after_recovery_message(source_slot_id, source)
             .await
+    }
+
+    // -----------------------------------------------------------------------
+    // M2–M4 Team Efficiency Orchestration APIs
+    // -----------------------------------------------------------------------
+
+    /// Phase 2.2: Save a clean `state.md` handoff for ANY member (Lead or
+    /// teammate), archive the previous handoff, clear the backend context
+    /// anchor, and restart the member runtime cleanly.
+    pub async fn handoff_agent(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        req: aionui_api_types::TeamHandoffRequest,
+    ) -> Result<aionui_api_types::TeamHandoffResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let agent = team
+            .agents
+            .iter()
+            .find(|a| a.slot_id == slot_id)
+            .cloned()
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+
+        let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
+        if let Some(ref sess) = session
+            && let Some(snapshot) = sess.work_coordinator().slot_snapshot(slot_id)
+            && let Some(batch) = snapshot.active_batch
+        {
+            if !req.force_now {
+                return Err(TeamError::MemberBusy {
+                    team_id: team_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    conversation_id: agent.conversation_id.clone(),
+                });
+            }
+            if let Some(turn_id) = snapshot.active_turn_id {
+                let _ = self
+                    .cancellation_port
+                    .cancel_agent_turn(user_id, &agent.conversation_id, &turn_id)
+                    .await;
+            }
+            sess.work_coordinator().cancel_batch(&batch, "handoff_force_now");
+        }
+
+        let tasks = self
+            .repo
+            .list_tasks(user_id, team_id)
+            .await?
+            .into_iter()
+            .filter_map(|row| TeamTask::from_row(&row).ok())
+            .collect::<Vec<_>>();
+        let unread = self
+            .repo
+            .list_messages_by_team(team_id, 50)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.to_agent_id == slot_id)
+            .filter_map(|row| crate::types::MailboxMessage::from_row(&row))
+            .collect::<Vec<_>>();
+
+        let reason = req.reason.as_deref().unwrap_or("manual_handoff");
+        let markdown = crate::state_files::render_handoff_state_md(
+            &team.name,
+            &team.workspace,
+            team_id,
+            &agent,
+            &tasks,
+            &unread,
+            reason,
+            req.summary.as_deref(),
+        );
+        let (state_path, archived_path) =
+            crate::state_files::write_member_state_md(&team.workspace, team_id, slot_id, &markdown)
+                .map_err(|e| TeamError::InvalidRequest(format!("failed to write state.md: {e}")))?;
+        let state_path_str = state_path.to_string_lossy().into_owned();
+        let archived_path_str = archived_path.map(|p| p.to_string_lossy().into_owned());
+
+        self.task_manager
+            .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamContextReset))
+            .await;
+        let _ = self
+            .conversation_port
+            .clear_context_anchor(user_id, &agent.conversation_id)
+            .await;
+
+        let mut runtime_status = TeamContextResetRuntimeStatus::Ready;
+        let mut session_rotated = false;
+        if let Some(sess) = session {
+            sess.clear_wake_board_snapshot(slot_id);
+            sess.clear_delivery_failure_notified(slot_id);
+            sess.clear_task_session_fingerprint(slot_id);
+            sess.set_pending_handoff_state(slot_id, markdown);
+            let _ = sess.scheduler().require_role_prompt(slot_id).await;
+            session_rotated = true;
+
+            if let Some(service) = self.self_ref.upgrade()
+                && let ReserveAttach::Start(lease) = sess.member_runtimes().reserve_restart(slot_id)
+            {
+                self.broadcast_agent_runtime_status(user_id, team_id, &agent, TeamAgentRuntimeStatus::Pending, None);
+                let outcome = attach_member_runtime_after_kill(
+                    service,
+                    Arc::clone(&sess),
+                    user_id.to_owned(),
+                    agent.clone(),
+                    self.task_manager.clone(),
+                    lease,
+                    false,
+                )
+                .await;
+                if !matches!(outcome, AttachOutcome::Ready) {
+                    runtime_status = TeamContextResetRuntimeStatus::Failed;
+                }
+            }
+            let _ = sess
+                .project_team_system_divider(
+                    slot_id,
+                    format!("Context rotated for {} · handoff saved to {state_path_str}", agent.name),
+                )
+                .await;
+        }
+
+        info!(
+            team_id,
+            slot_id,
+            reason,
+            state_path = %state_path_str,
+            archived_path = ?archived_path_str,
+            "team member handoff rotation completed"
+        );
+        Ok(aionui_api_types::TeamHandoffResponse {
+            team_id: team_id.to_owned(),
+            slot_id: slot_id.to_owned(),
+            state_path: state_path_str,
+            archived_path: archived_path_str,
+            session_rotated,
+            runtime_status,
+        })
+    }
+
+    /// Background trigger called by the event loop when a slot crosses its
+    /// configured context budget threshold (Phase 2.2).
+    pub(crate) async fn trigger_auto_handoff(
+        &self,
+        team_id: &str,
+        slot_id: &str,
+        reason: &str,
+    ) -> Result<(), TeamError> {
+        let user_id = self.team_owner_user_id(team_id).await?;
+        let _ = self
+            .handoff_agent(
+                &user_id,
+                team_id,
+                slot_id,
+                aionui_api_types::TeamHandoffRequest {
+                    reason: Some(reason.to_owned()),
+                    summary: None,
+                    force_now: false,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Phase 2.1: Reset a worker's backend context anchor between tasks so
+    /// unrelated task histories don't bleed across task boundaries.
+    pub(crate) async fn reset_worker_context_for_new_task(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+    ) -> Result<(), TeamError> {
+        let session = self.published_session(team_id)?;
+        let agent = session.scheduler().get_agent(slot_id).await?;
+        if agent.role == TeammateRole::Lead {
+            return Ok(());
+        }
+        self.task_manager
+            .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamContextReset))
+            .await;
+        let _ = self
+            .conversation_port
+            .clear_context_anchor(user_id, &agent.conversation_id)
+            .await;
+        session.clear_wake_board_snapshot(slot_id);
+        let _ = session.scheduler().require_role_prompt(slot_id).await;
+        self.conversation_port
+            .warmup_agent_process(user_id, &agent.conversation_id, &self.task_manager)
+            .await?;
+        info!(team_id, slot_id, "task-scoped worker session reset completed");
+        Ok(())
+    }
+
+    /// Phase 2.3: Persist a task's full markdown report to `.aionui-team/<team>/tasks/<id>/result.md`.
+    pub(crate) async fn write_task_result(
+        &self,
+        team_id: &str,
+        task_id: &str,
+        markdown: &str,
+    ) -> Result<String, TeamError> {
+        let user_id = self.team_owner_user_id(team_id).await?;
+        let team = self.load_owned_team(&user_id, team_id).await?;
+        let _ = crate::state_files::write_task_result_md(&team.workspace, team_id, task_id, markdown)
+            .map_err(|e| TeamError::InvalidRequest(format!("failed to write result.md: {e}")))?;
+        Ok(crate::state_files::task_result_rel_path(team_id, task_id))
+    }
+
+    /// Phase 2.3 / 6.7: Read a task's `result.md` file for the task detail drawer.
+    pub async fn get_task_result(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+    ) -> Result<aionui_api_types::TeamTaskResultResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let task_row = self
+            .repo
+            .find_task_by_id(user_id, team_id, task_id)
+            .await?
+            .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
+        let rel_path = task_row
+            .result_path
+            .unwrap_or_else(|| crate::state_files::task_result_rel_path(team_id, task_id));
+        let content = crate::state_files::read_task_result_md(&team.workspace, team_id, task_id);
+        Ok(aionui_api_types::TeamTaskResultResponse {
+            team_id: team_id.to_owned(),
+            task_id: task_id.to_owned(),
+            result_path: rel_path,
+            exists: content.is_some(),
+            content,
+        })
+    }
+
+    /// Phase 3.3: Launch a background build/test/lint check under an optional
+    /// named exclusive resource lock; wakes ONLY the calling slot on finish.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_team_check(
+        &self,
+        team_id: &str,
+        caller_slot_id: &str,
+        command: String,
+        cwd: Option<String>,
+        exclusive_resource: Option<String>,
+        timeout_secs: Option<u64>,
+        tail_lines: Option<usize>,
+    ) -> Result<serde_json::Value, TeamError> {
+        let session = self.published_session(team_id)?;
+        let locks = Arc::clone(session.resource_locks());
+        let session_weak = Arc::downgrade(&session);
+        let slot_for_cb = caller_slot_id.to_owned();
+        let req = crate::check_runner::RunCheckRequest {
+            team_id: team_id.to_owned(),
+            workspace: session.team_workspace().to_owned(),
+            slot_id: caller_slot_id.to_owned(),
+            command,
+            cwd,
+            label: None,
+            tail_lines: tail_lines
+                .unwrap_or(crate::check_runner::DEFAULT_CHECK_TAIL_LINES)
+                .clamp(10, 400),
+            timeout_secs: timeout_secs
+                .unwrap_or(crate::check_runner::DEFAULT_CHECK_TIMEOUT_SECS)
+                .clamp(5, 1800),
+            exclusive_resource,
+        };
+        let on_complete: crate::check_runner::CheckCompletionCallback = Arc::new(move |completion| {
+            let session_weak = session_weak.clone();
+            let slot_id = slot_for_cb.clone();
+            Box::pin(async move {
+                let Some(sess) = session_weak.upgrade() else {
+                    return;
+                };
+                let body = crate::check_runner::format_check_completion_message(&completion);
+                let summary = format!(
+                    "Check {} {} ({} ms)",
+                    completion.check_id,
+                    if completion.timed_out {
+                        "timed out"
+                    } else if completion.exit_code == Some(0) {
+                        "passed"
+                    } else {
+                        "failed"
+                    },
+                    completion.duration_ms
+                );
+                if let Err(error) = sess.enqueue_check_completion(&slot_id, &body, &summary).await {
+                    warn!(
+                        slot_id = %slot_id,
+                        check_id = %completion.check_id,
+                        %error,
+                        "failed to deliver team_run_check completion to caller slot"
+                    );
+                }
+            })
+        });
+        let started = crate::check_runner::spawn_background_check(req, locks, on_complete);
+        Ok(serde_json::json!({
+            "status": "running",
+            "check_id": started.check_id,
+            "log_path": started.log_path.to_string_lossy(),
+            "exclusive_resource": started.exclusive_resource,
+        }))
+    }
+
+    /// Phase 3.1 / 3.2 / 3.5: Deterministically assign ready, unassigned tasks
+    /// to idle worker slots without waking the Lead.
+    pub(crate) async fn try_auto_dispatch_team(&self, team_id: &str) -> Result<usize, TeamError> {
+        let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) else {
+            return Ok(0);
+        };
+        let settings = session.efficiency_settings();
+        if !settings.auto_dispatch || settings.paused {
+            return Ok(0);
+        }
+        let tasks = session.scheduler().list_tasks().await?;
+        let agents = session.scheduler().list_agents().await;
+        let active_locks: HashSet<String> = session
+            .resource_locks()
+            .active_locks()
+            .into_iter()
+            .map(|lock| lock.resource)
+            .collect();
+
+        let assignments =
+            crate::dispatcher::select_ready_dispatch_assignments(&tasks, &agents, &settings, &active_locks);
+        if assignments.is_empty() {
+            return Ok(0);
+        }
+
+        let user_id = session.user_id().to_owned();
+        let lead_slot_id = session.scheduler().find_lead_slot_id().await;
+        let mut dispatched = 0usize;
+        for assignment in assignments {
+            if session
+                .work_coordinator()
+                .slot_snapshot(&assignment.target_slot_id)
+                .is_some_and(|s| {
+                    s.active_batch.is_some() || s.queued_foreground_count > 0 || s.queued_background_count > 0
+                })
+            {
+                continue;
+            }
+            if let Some(ref model) = assignment.routed_model {
+                let current_model = agents
+                    .iter()
+                    .find(|a| a.slot_id == assignment.target_slot_id)
+                    .map(|a| a.model.as_str())
+                    .unwrap_or("");
+                if current_model != model.as_str() {
+                    let _ = self
+                        .persist_member_model_selection(
+                            &user_id,
+                            team_id,
+                            &assignment.target_slot_id,
+                            model,
+                            ModelPersistTrigger::ExplicitRequest,
+                        )
+                        .await;
+                }
+            }
+
+            let update = crate::task_board::TaskUpdate {
+                status: Some(crate::types::TaskStatus::InProgress),
+                owner: Some(assignment.target_slot_id.clone()),
+                ..Default::default()
+            };
+            let updated_task = match session
+                .scheduler()
+                .update_task_with_update(&assignment.task_id, &update)
+                .await
+            {
+                Ok(task) => task,
+                Err(error) => {
+                    warn!(team_id, task_id = %assignment.task_id, %error, "auto-dispatch task update failed");
+                    continue;
+                }
+            };
+
+            let notice = format!(
+                "📋 Auto-dispatched task (#{}): {}{}",
+                updated_task.id,
+                updated_task.subject,
+                updated_task
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!("\n\n{d}"))
+                    .unwrap_or_default()
+            );
+            let deliver_res = if let Some(ref lead) = lead_slot_id {
+                session
+                    .send_agent_message_from_agent(lead, &assignment.target_slot_id, &notice, None)
+                    .await
+                    .map(|_| ())
+            } else {
+                session
+                    .enqueue_check_completion(&assignment.target_slot_id, &notice, "Auto-dispatched task")
+                    .await
+            };
+            if let Err(error) = deliver_res {
+                warn!(
+                    team_id,
+                    task_id = %assignment.task_id,
+                    slot_id = %assignment.target_slot_id,
+                    %error,
+                    "auto-dispatch worker wake failed"
+                );
+                continue;
+            }
+            dispatched += 1;
+            info!(
+                team_id,
+                task_id = %assignment.task_id,
+                slot_id = %assignment.target_slot_id,
+                routed_model = ?assignment.routed_model,
+                routed_effort = ?assignment.routed_effort,
+                "auto-dispatched ready task to idle worker"
+            );
+        }
+        Ok(dispatched)
+    }
+
+    /// Phase 3.4: List currently held named resource locks for the team.
+    pub async fn list_resource_locks(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<aionui_api_types::TeamResourceLockStatus>, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) else {
+            return Ok(Vec::new());
+        };
+        Ok(session.resource_locks().active_locks())
+    }
+
+    /// Phase 3.6: Pause automatic dispatch immediately (in-flight turns finish
+    /// cleanly; no new queued tasks are dispatched until resumed).
+    pub async fn pause_team(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<aionui_api_types::TeamPauseStateResponse, TeamError> {
+        self.update_efficiency_settings(
+            user_id,
+            team_id,
+            aionui_api_types::UpdateTeamEfficiencySettingsRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(aionui_api_types::TeamPauseStateResponse {
+            team_id: team_id.to_owned(),
+            paused: true,
+            dispatched_tasks: 0,
+        })
+    }
+
+    /// Phase 3.6: Resume automatic dispatch and immediately dispatch any ready tasks.
+    pub async fn resume_team(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<aionui_api_types::TeamPauseStateResponse, TeamError> {
+        self.update_efficiency_settings(
+            user_id,
+            team_id,
+            aionui_api_types::UpdateTeamEfficiencySettingsRequest {
+                paused: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let dispatched_tasks = self.try_auto_dispatch_team(team_id).await.unwrap_or(0);
+        Ok(aionui_api_types::TeamPauseStateResponse {
+            team_id: team_id.to_owned(),
+            paused: false,
+            dispatched_tasks,
+        })
+    }
+
+    /// Phase 4.3: Put an idle non-Lead worker process to sleep (zero RAM/process
+    /// cost while keeping the slot on the roster for instant lazy re-attach).
+    pub async fn sleep_agent(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+    ) -> Result<aionui_api_types::TeamSleepAgentResponse, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let agent = team
+            .agents
+            .iter()
+            .find(|a| a.slot_id == slot_id)
+            .cloned()
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        if agent.role == TeammateRole::Lead {
+            return Err(TeamError::InvalidRequest("cannot sleep the team lead".into()));
+        }
+
+        let mut asleep = false;
+        if let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) {
+            if session.work_coordinator().slot_snapshot(slot_id).is_some_and(|s| {
+                s.active_batch.is_some() || s.queued_foreground_count > 0 || s.queued_background_count > 0
+            }) {
+                return Err(TeamError::MemberBusy {
+                    team_id: team_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    conversation_id: agent.conversation_id.clone(),
+                });
+            }
+            if session.member_runtimes().mark_dormant(slot_id) {
+                session.event_loops().remove(slot_id);
+                session.clear_slot_idle(slot_id);
+                self.task_manager
+                    .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::IdleTimeout))
+                    .await;
+                let _ = session
+                    .scheduler()
+                    .set_status(slot_id, crate::types::TeammateStatus::Idle)
+                    .await;
+                self.broadcast_agent_runtime_status(user_id, team_id, &agent, TeamAgentRuntimeStatus::Dormant, None);
+                asleep = true;
+            }
+        }
+        info!(team_id, slot_id, asleep, "team worker sleep processed");
+        Ok(aionui_api_types::TeamSleepAgentResponse {
+            team_id: team_id.to_owned(),
+            slot_id: slot_id.to_owned(),
+            asleep,
+        })
+    }
+
+    /// Phase 7.3: Switch the Lead's backend/provider and/or model mid-project
+    /// while preserving `lead_agent_id`, conversation timeline, task board, and
+    /// mailbox via automatic `state.md` handoff.
+    pub async fn switch_lead_provider(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        req: aionui_api_types::SwitchLeadProviderRequest,
+    ) -> Result<aionui_api_types::SwitchLeadProviderResponse, TeamError> {
+        let new_backend = req.backend.trim().to_owned();
+        if new_backend.is_empty() {
+            return Err(TeamError::InvalidRequest("backend must not be empty".into()));
+        }
+        let lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+
+        let mut team = self.load_owned_team(user_id, team_id).await?;
+        let lead_idx = team
+            .agents
+            .iter()
+            .position(|a| a.role == TeammateRole::Lead)
+            .ok_or_else(|| TeamError::AgentNotFound("no lead agent in team".into()))?;
+        let lead_slot_id = team.agents[lead_idx].slot_id.clone();
+        let lead_conversation_id = team.agents[lead_idx].conversation_id.clone();
+        let previous_backend = team.agents[lead_idx].backend.clone();
+        let previous_model = team.agents[lead_idx].model.clone();
+        let new_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| previous_model.clone());
+
+        let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
+        if let Some(ref sess) = session
+            && let Some(snapshot) = sess.work_coordinator().slot_snapshot(&lead_slot_id)
+            && let Some(batch) = snapshot.active_batch
+        {
+            if !req.force_now {
+                return Err(TeamError::MemberBusy {
+                    team_id: team_id.to_owned(),
+                    slot_id: lead_slot_id.clone(),
+                    conversation_id: lead_conversation_id.clone(),
+                });
+            }
+            if let Some(turn_id) = snapshot.active_turn_id {
+                let _ = self
+                    .cancellation_port
+                    .cancel_agent_turn(user_id, &lead_conversation_id, &turn_id)
+                    .await;
+            }
+            sess.work_coordinator().cancel_batch(&batch, "lead_provider_switch");
+        }
+
+        let tasks = self
+            .repo
+            .list_tasks(user_id, team_id)
+            .await?
+            .into_iter()
+            .filter_map(|row| TeamTask::from_row(&row).ok())
+            .collect::<Vec<_>>();
+        let unread = self
+            .repo
+            .list_messages_by_team(team_id, 50)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.to_agent_id == lead_slot_id)
+            .filter_map(|row| crate::types::MailboxMessage::from_row(&row))
+            .collect::<Vec<_>>();
+        let reason = req.reason.unwrap_or_else(|| {
+            format!("lead_provider_switch ({previous_backend}/{previous_model} -> {new_backend}/{new_model})")
+        });
+        let markdown = crate::state_files::render_handoff_state_md(
+            &team.name,
+            &team.workspace,
+            team_id,
+            &team.agents[lead_idx],
+            &tasks,
+            &unread,
+            &reason,
+            None,
+        );
+        let (state_path, _) =
+            crate::state_files::write_member_state_md(&team.workspace, team_id, &lead_slot_id, &markdown)
+                .map_err(|e| TeamError::InvalidRequest(format!("failed to write Lead handoff state.md: {e}")))?;
+        let state_path_str = state_path.to_string_lossy().into_owned();
+
+        // Persist updated Lead backend & model to team row + conversation config.
+        team.agents[lead_idx].backend = new_backend.clone();
+        team.agents[lead_idx].model = new_model.clone();
+        let updated_lead = team.agents[lead_idx].clone();
+
+        self.task_manager
+            .kill_and_wait(&lead_conversation_id, Some(AgentKillReason::TeamContextReset))
+            .await;
+        let _ = self
+            .conversation_port
+            .clear_context_anchor(user_id, &lead_conversation_id)
+            .await;
+        self.conversation_port
+            .patch_runtime_config(
+                &lead_conversation_id,
+                serde_json::json!({
+                    "backend": new_backend,
+                    "current_model_id": new_model,
+                }),
+            )
+            .await?;
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    agents: Some(serde_json::to_string(&team.agents)?),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let divider_message = format!("Lead switched to {new_backend} · {new_model} · handoff saved");
+        let mut runtime_status = TeamContextResetRuntimeStatus::Ready;
+        if let Some(sess) = session {
+            sess.update_agent_backend_and_model(&lead_slot_id, &new_backend, &new_model)
+                .await?;
+            sess.clear_wake_board_snapshot(&lead_slot_id);
+            sess.clear_delivery_failure_notified(&lead_slot_id);
+            sess.set_pending_handoff_state(&lead_slot_id, markdown);
+            let _ = sess.scheduler().require_role_prompt(&lead_slot_id).await;
+
+            if let Some(service) = self.self_ref.upgrade()
+                && let ReserveAttach::Start(lease) = sess.member_runtimes().reserve_restart(&lead_slot_id)
+            {
+                self.broadcast_agent_runtime_status(
+                    user_id,
+                    team_id,
+                    &updated_lead,
+                    TeamAgentRuntimeStatus::Pending,
+                    None,
+                );
+                let outcome = attach_member_runtime_after_kill(
+                    service,
+                    Arc::clone(&sess),
+                    user_id.to_owned(),
+                    updated_lead.clone(),
+                    self.task_manager.clone(),
+                    lease,
+                    false,
+                )
+                .await;
+                if !matches!(outcome, AttachOutcome::Ready) {
+                    runtime_status = TeamContextResetRuntimeStatus::Failed;
+                }
+            }
+            let _ = sess
+                .project_team_system_divider(&lead_slot_id, divider_message.clone())
+                .await;
+        }
+
+        info!(
+            team_id,
+            slot_id = %lead_slot_id,
+            previous_backend,
+            new_backend,
+            new_model,
+            state_path = %state_path_str,
+            "team lead provider switched"
+        );
+        Ok(aionui_api_types::SwitchLeadProviderResponse {
+            team_id: team_id.to_owned(),
+            lead_slot_id,
+            previous_backend,
+            backend: new_backend,
+            model: new_model,
+            state_path: state_path_str,
+            divider_message,
+            runtime_status,
+        })
     }
 }
 
@@ -5132,5 +5905,181 @@ mod tests {
             .expect_err("team config options must reject cross-user access");
 
         assert!(matches!(err, crate::error::TeamError::TeamNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn m2_handoff_agent_writes_and_archives_state_md_for_lead() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Handoff Team"))
+            .await
+            .unwrap();
+        let lead_slot = created.assistants[0].slot_id.clone();
+
+        let first = svc
+            .handoff_agent(
+                "user-test",
+                &created.id,
+                &lead_slot,
+                aionui_api_types::TeamHandoffRequest {
+                    reason: Some("first_rotation".into()),
+                    summary: Some("Working on M2 handoff".into()),
+                    force_now: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.slot_id, lead_slot);
+        assert!(std::path::Path::new(&first.state_path).exists());
+        assert!(first.archived_path.is_none());
+
+        let second = svc
+            .handoff_agent(
+                "user-test",
+                &created.id,
+                &lead_slot,
+                aionui_api_types::TeamHandoffRequest {
+                    reason: Some("second_rotation".into()),
+                    summary: Some("Continuing M2".into()),
+                    force_now: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(second.archived_path.is_some());
+        assert!(std::path::Path::new(second.archived_path.as_ref().unwrap()).exists());
+    }
+
+    #[tokio::test]
+    async fn m3_pause_and_resume_team_persists_state() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Pause Team"))
+            .await
+            .unwrap();
+
+        let paused = svc.pause_team("user-test", &created.id).await.unwrap();
+        assert!(paused.paused);
+        let settings = svc.get_efficiency_settings("user-test", &created.id).await.unwrap();
+        assert!(settings.paused);
+
+        let resumed = svc.resume_team("user-test", &created.id).await.unwrap();
+        assert!(!resumed.paused);
+        let settings = svc.get_efficiency_settings("user-test", &created.id).await.unwrap();
+        assert!(!settings.paused);
+    }
+
+    #[tokio::test]
+    async fn m3_lead_only_chat_rejects_direct_worker_messages() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Lead Only Team"))
+            .await
+            .unwrap();
+        let worker = svc
+            .add_agent(
+                "user-test",
+                &created.id,
+                AddAgentRequest {
+                    name: "Worker-1".into(),
+                    role: "teammate".into(),
+                    backend: Some("acp".into()),
+                    model: "claude".into(),
+                    assistant_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        svc.update_efficiency_settings(
+            "user-test",
+            &created.id,
+            aionui_api_types::UpdateTeamEfficiencySettingsRequest {
+                lead_only_chat: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = svc
+            .send_message_to_agent("user-test", &created.id, &worker.slot_id, "bypass lead", None)
+            .await
+            .expect_err("direct message to worker must be rejected in lead-only mode");
+        assert!(matches!(err, TeamError::Forbidden(_)));
+    }
+
+    #[tokio::test]
+    async fn m3_task_result_roundtrips_markdown_file() {
+        let (svc, repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Result Team"))
+            .await
+            .unwrap();
+        repo.create_task(
+            "user-test",
+            &aionui_db::models::TeamTaskRow {
+                id: "t-res-1".into(),
+                team_id: created.id.clone(),
+                subject: "Build feature".into(),
+                description: None,
+                status: "completed".into(),
+                owner: None,
+                blocked_by: "[]".into(),
+                blocks: "[]".into(),
+                metadata: None,
+                kind: Some("implement".into()),
+                task_class: Some("standard".into()),
+                requires_review: false,
+                exclusive_resource: None,
+                contract: None,
+                result_path: None,
+                created_at: 1,
+                updated_at: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+        let rel = svc
+            .write_task_result(&created.id, "t-res-1", "STATUS: completed\nSUMMARY: All tests pass.")
+            .await
+            .unwrap();
+        assert!(rel.ends_with("t-res-1/result.md"));
+
+        let res = svc.get_task_result("user-test", &created.id, "t-res-1").await.unwrap();
+        assert!(res.exists);
+        assert!(res.content.unwrap().contains("All tests pass."));
+    }
+
+    #[tokio::test]
+    async fn m4_switch_lead_provider_updates_backend_and_saves_handoff() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Switch Lead Team"))
+            .await
+            .unwrap();
+
+        let switched = svc
+            .switch_lead_provider(
+                "user-test",
+                &created.id,
+                aionui_api_types::SwitchLeadProviderRequest {
+                    backend: "codex".into(),
+                    model: Some("gpt-5.3-codex".into()),
+                    reason: Some("limit_reached".into()),
+                    force_now: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched.backend, "codex");
+        assert_eq!(switched.model, "gpt-5.3-codex");
+        assert!(switched.divider_message.contains("codex"));
+        assert!(std::path::Path::new(&switched.state_path).exists());
+
+        let reloaded = svc.get_team("user-test", &created.id).await.unwrap();
+        assert_eq!(reloaded.assistants[0].backend, "codex");
+        assert_eq!(reloaded.assistants[0].model, "gpt-5.3-codex");
     }
 }

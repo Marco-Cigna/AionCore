@@ -463,8 +463,9 @@ impl ITeamRepository for SqliteTeamRepository {
         let result = sqlx::query(
             "INSERT INTO team_tasks \
                 (id, team_id, subject, description, status, owner, \
-                 blocked_by, blocks, metadata, created_at, updated_at) \
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 blocked_by, blocks, metadata, kind, task_class, requires_review, \
+                 exclusive_resource, contract, result_path, created_at, updated_at) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
              WHERE EXISTS (SELECT 1 FROM teams t WHERE t.id = ? AND t.user_id = ?)",
         )
         .bind(&row.id)
@@ -476,6 +477,12 @@ impl ITeamRepository for SqliteTeamRepository {
         .bind(&row.blocked_by)
         .bind(&row.blocks)
         .bind(&row.metadata)
+        .bind(&row.kind)
+        .bind(&row.task_class)
+        .bind(row.requires_review)
+        .bind(&row.exclusive_resource)
+        .bind(&row.contract)
+        .bind(&row.result_path)
         .bind(row.created_at)
         .bind(row.updated_at)
         .bind(&row.team_id)
@@ -530,6 +537,24 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.metadata.is_some() {
             set_clauses.push("metadata = ?");
         }
+        if params.kind.is_some() {
+            set_clauses.push("kind = ?");
+        }
+        if params.task_class.is_some() {
+            set_clauses.push("task_class = ?");
+        }
+        if params.requires_review.is_some() {
+            set_clauses.push("requires_review = ?");
+        }
+        if params.exclusive_resource.is_some() {
+            set_clauses.push("exclusive_resource = ?");
+        }
+        if params.contract.is_some() {
+            set_clauses.push("contract = ?");
+        }
+        if params.result_path.is_some() {
+            set_clauses.push("result_path = ?");
+        }
 
         if set_clauses.is_empty() {
             return Ok(());
@@ -558,6 +583,24 @@ impl ITeamRepository for SqliteTeamRepository {
         }
         if let Some(ref metadata) = params.metadata {
             query = query.bind(metadata);
+        }
+        if let Some(ref kind) = params.kind {
+            query = query.bind(kind);
+        }
+        if let Some(ref task_class) = params.task_class {
+            query = query.bind(task_class);
+        }
+        if let Some(requires_review) = params.requires_review {
+            query = query.bind(requires_review);
+        }
+        if let Some(ref exclusive_resource) = params.exclusive_resource {
+            query = query.bind(exclusive_resource);
+        }
+        if let Some(ref contract) = params.contract {
+            query = query.bind(contract);
+        }
+        if let Some(ref result_path) = params.result_path {
+            query = query.bind(result_path);
         }
         query = query.bind(now_ms());
         query = query.bind(team_id);

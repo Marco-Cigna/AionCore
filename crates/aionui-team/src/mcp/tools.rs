@@ -5,7 +5,7 @@ use crate::types::TeammateRole;
 pub use aionui_api_types::{
     TEAM_DESCRIBE_ASSISTANT_DESCRIPTION, TEAM_LIST_ASSISTANTS_DESCRIPTION, TEAM_SPAWN_AGENT_DESCRIPTION,
 };
-use aionui_api_types::{TeamToolPermission, TeamToolRole};
+use aionui_api_types::{TeamTaskClass, TeamTaskContract, TeamTaskKind, TeamToolPermission, TeamToolRole};
 
 // ---------------------------------------------------------------------------
 // Tool descriptors (returned by tools/list)
@@ -87,6 +87,16 @@ pub struct TaskCreateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    pub kind: Option<TeamTaskKind>,
+    #[serde(default)]
+    pub task_class: Option<TeamTaskClass>,
+    #[serde(default)]
+    pub requires_review: Option<bool>,
+    #[serde(default)]
+    pub exclusive_resource: Option<String>,
+    #[serde(default)]
+    pub contract: Option<TeamTaskContract>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +106,31 @@ pub struct TaskUpdateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    pub kind: Option<TeamTaskKind>,
+    #[serde(default)]
+    pub task_class: Option<TeamTaskClass>,
+    #[serde(default)]
+    pub requires_review: Option<bool>,
+    #[serde(default)]
+    pub exclusive_resource: Option<String>,
+    #[serde(default)]
+    pub contract: Option<TeamTaskContract>,
+    #[serde(default)]
+    pub result_markdown: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunCheckInput {
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub exclusive_resource: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub tail_lines: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,7 +196,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 13);
+        assert_eq!(all_tool_descriptors().len(), 14);
     }
 
     #[test]
@@ -170,7 +205,7 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 14);
     }
 
     #[test]

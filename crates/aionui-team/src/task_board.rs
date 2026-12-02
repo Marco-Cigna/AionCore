@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aionui_api_types::TeamTaskChange;
+use aionui_api_types::{TeamTaskChange, TeamTaskClass, TeamTaskContract, TeamTaskKind};
 use aionui_common::{generate_id, now_ms};
 use aionui_db::ITeamRepository;
 use aionui_db::UpdateTaskParams;
@@ -21,6 +21,18 @@ pub struct TaskBoard {
     user_id: String,
 }
 
+/// Structured options when creating a task on the board (Phases 2.4 & 3.0).
+#[derive(Debug, Clone, Default)]
+pub struct TaskCreateOptions {
+    pub kind: Option<TeamTaskKind>,
+    pub task_class: Option<TeamTaskClass>,
+    pub requires_review: bool,
+    pub exclusive_resource: Option<String>,
+    pub contract: Option<TeamTaskContract>,
+    pub metadata: Option<serde_json::Value>,
+    pub result_path: Option<String>,
+}
+
 /// Optional fields for task update.
 #[derive(Debug, Clone, Default)]
 pub struct TaskUpdate {
@@ -29,6 +41,12 @@ pub struct TaskUpdate {
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
     pub metadata: Option<serde_json::Value>,
+    pub kind: Option<TeamTaskKind>,
+    pub task_class: Option<TeamTaskClass>,
+    pub requires_review: Option<bool>,
+    pub exclusive_resource: Option<String>,
+    pub contract: Option<TeamTaskContract>,
+    pub result_path: Option<String>,
 }
 
 impl TaskBoard {
@@ -58,6 +76,26 @@ impl TaskBoard {
         owner: Option<&str>,
         blocked_by: &[String],
     ) -> Result<TeamTask, TeamError> {
+        self.create_task_with_options(
+            team_id,
+            subject,
+            description,
+            owner,
+            blocked_by,
+            TaskCreateOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn create_task_with_options(
+        &self,
+        team_id: &str,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        options: TaskCreateOptions,
+    ) -> Result<TeamTask, TeamError> {
         for dep_id in blocked_by {
             let dep = self.repo.find_task_by_id(&self.user_id, team_id, dep_id).await?;
             if dep.is_none() {
@@ -68,6 +106,11 @@ impl TaskBoard {
         let task_id = generate_id();
         let now = now_ms();
         let blocked_by_json = serde_json::to_string(blocked_by)?;
+        let metadata_json = options.metadata.as_ref().map(serde_json::to_string).transpose()?;
+        let contract_json = options.contract.as_ref().map(serde_json::to_string).transpose()?;
+        let result_path = options
+            .result_path
+            .or_else(|| Some(crate::state_files::task_result_rel_path(team_id, &task_id)));
 
         let row = TeamTaskRow {
             id: task_id.clone(),
@@ -78,7 +121,13 @@ impl TaskBoard {
             owner: owner.map(str::to_owned),
             blocked_by: blocked_by_json,
             blocks: "[]".to_owned(),
-            metadata: None,
+            metadata: metadata_json,
+            kind: options.kind.map(|k| k.as_str().to_owned()),
+            task_class: options.task_class.map(|c| c.as_str().to_owned()),
+            requires_review: options.requires_review,
+            exclusive_resource: options.exclusive_resource,
+            contract: contract_json,
+            result_path,
             created_at: now,
             updated_at: now,
         };
@@ -113,6 +162,12 @@ impl TaskBoard {
             owner: update.owner.clone(),
             blocked_by: update.blocked_by.as_ref().map(serde_json::to_string).transpose()?,
             metadata: update.metadata.as_ref().map(serde_json::to_string).transpose()?,
+            kind: update.kind.map(|k| k.as_str().to_owned()),
+            task_class: update.task_class.map(|c| c.as_str().to_owned()),
+            requires_review: update.requires_review,
+            exclusive_resource: update.exclusive_resource.clone(),
+            contract: update.contract.as_ref().map(serde_json::to_string).transpose()?,
+            result_path: update.result_path.clone(),
         };
 
         self.repo.update_task(&self.user_id, team_id, task_id, &params).await?;

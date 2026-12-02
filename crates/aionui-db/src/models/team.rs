@@ -95,6 +95,18 @@ pub struct TeamTaskRow {
     pub blocks: String,
     /// JSON object: arbitrary extension metadata.
     pub metadata: Option<String>,
+    /// Task kind (`implement` | `test` | `fix` | `research` | `review` | `release`).
+    pub kind: Option<String>,
+    /// Difficulty/routing class (`mechanical` | `standard` | `complex`).
+    pub task_class: Option<String>,
+    /// Whether completion requires an independent review gate before done.
+    pub requires_review: bool,
+    /// Optional team-level exclusive resource lock name (e.g. `gradle`, `game-client`).
+    pub exclusive_resource: Option<String>,
+    /// JSON-serialized `TeamTaskContract`.
+    pub contract: Option<String>,
+    /// Workspace-relative path to `.aionui-team/<team>/tasks/<id>/result.md`.
+    pub result_path: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -154,6 +166,12 @@ mod tests {
             blocked_by: "[]".into(),
             blocks: "[]".into(),
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -175,6 +193,12 @@ mod tests {
             blocked_by: r#"["tk0"]"#.into(),
             blocks: r#"["tk2","tk3"]"#.into(),
             metadata: Some(r#"{"priority":"high"}"#.into()),
+            kind: Some("implement".into()),
+            task_class: Some("standard".into()),
+            requires_review: true,
+            exclusive_resource: Some("gradle".into()),
+            contract: None,
+            result_path: Some(".aionui-team/t1/tasks/tk1/result.md".into()),
             created_at: 1000,
             updated_at: 2000,
         };

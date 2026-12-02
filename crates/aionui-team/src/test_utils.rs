@@ -616,6 +616,7 @@ pub(crate) mod workspace_harness {
     pub(crate) struct FullMockTeamRepo {
         teams: Mutex<Vec<TeamRow>>,
         messages: Mutex<Vec<aionui_db::models::MailboxMessageRow>>,
+        tasks: Mutex<Vec<TeamTaskRow>>,
     }
 
     impl FullMockTeamRepo {
@@ -623,6 +624,7 @@ pub(crate) mod workspace_harness {
             Self {
                 teams: Mutex::new(Vec::new()),
                 messages: Mutex::new(Vec::new()),
+                tasks: Mutex::new(Vec::new()),
             }
         }
     }
@@ -683,6 +685,9 @@ pub(crate) mod workspace_harness {
             }
             if let Some(ref session_mode) = params.session_mode {
                 team.session_mode = Some(session_mode.clone());
+            }
+            if let Some(ref efficiency_settings) = params.efficiency_settings {
+                team.efficiency_settings = Some(efficiency_settings.clone());
             }
             team.updated_at = now_ms();
             Ok(())
@@ -839,17 +844,24 @@ pub(crate) mod workspace_harness {
             Ok(())
         }
 
-        async fn create_task(&self, _user_id: &str, _row: &TeamTaskRow) -> Result<(), DbError> {
+        async fn create_task(&self, _user_id: &str, row: &TeamTaskRow) -> Result<(), DbError> {
+            self.tasks.lock().unwrap().push(row.clone());
             Ok(())
         }
 
         async fn find_task_by_id(
             &self,
             _user_id: &str,
-            _team_id: &str,
-            _task_id: &str,
+            team_id: &str,
+            task_id: &str,
         ) -> Result<Option<TeamTaskRow>, DbError> {
-            Ok(None)
+            Ok(self
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| t.team_id == team_id && t.id == task_id)
+                .cloned())
         }
 
         async fn update_task(

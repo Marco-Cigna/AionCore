@@ -3,6 +3,27 @@ use crate::error::TeamError;
 use crate::types::{MailboxMessage, MailboxMessageType, TeammateRole};
 
 impl TeammateManager {
+    pub async fn create_task_with_options(
+        &self,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        options: crate::task_board::TaskCreateOptions,
+    ) -> Result<crate::types::TeamTask, TeamError> {
+        self.task_board
+            .create_task_with_options(&self.team_id, subject, description, owner, blocked_by, options)
+            .await
+    }
+
+    pub async fn update_task_with_update(
+        &self,
+        task_id: &str,
+        update: &crate::task_board::TaskUpdate,
+    ) -> Result<crate::types::TeamTask, TeamError> {
+        self.task_board.update_task(&self.team_id, task_id, update).await
+    }
+
     pub async fn create_task(
         &self,
         subject: &str,

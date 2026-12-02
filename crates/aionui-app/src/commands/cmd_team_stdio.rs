@@ -181,6 +181,21 @@ struct TaskCreateParams {
     /// Task IDs this task depends on.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Task kind: implement, test, fix, research, review, release.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Task complexity class: mechanical, standard, complex.
+    #[serde(default)]
+    task_class: Option<String>,
+    /// Whether completion spawns a review task.
+    #[serde(default)]
+    requires_review: Option<bool>,
+    /// Optional exclusive resource lock name.
+    #[serde(default)]
+    exclusive_resource: Option<String>,
+    /// Optional structured task contract.
+    #[serde(default)]
+    contract: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -199,6 +214,43 @@ struct TaskUpdateParams {
     /// New dependency list.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Task kind.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Task complexity class.
+    #[serde(default)]
+    task_class: Option<String>,
+    /// Whether completion spawns a review task.
+    #[serde(default)]
+    requires_review: Option<bool>,
+    /// Optional exclusive resource lock name.
+    #[serde(default)]
+    exclusive_resource: Option<String>,
+    /// Optional structured task contract.
+    #[serde(default)]
+    contract: Option<serde_json::Value>,
+    /// Optional full markdown report saved to result.md.
+    #[serde(default)]
+    result_markdown: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunCheckParams {
+    /// Shell command to run asynchronously.
+    command: String,
+    /// Optional working directory.
+    #[serde(default)]
+    cwd: Option<String>,
+    /// Optional exclusive resource lock name.
+    #[serde(default)]
+    exclusive_resource: Option<String>,
+    /// Timeout in seconds.
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    /// Number of trailing output lines to include in the wake summary.
+    #[serde(default)]
+    tail_lines: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -346,18 +398,26 @@ impl TeamStdioServer {
         .await
     }
 
-    #[tool(name = "team_task_create", description = "Create a new task on the team task board.")]
+    #[tool(
+        name = "team_task_create",
+        description = "Create a new task on the team task board. Omit owner to auto-dispatch to the next free worker."
+    )]
     async fn task_create(&self, Parameters(params): Parameters<TaskCreateParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_task_create",
-            &serde_json::json!({
-                "subject": params.subject,
-                "description": params.description,
-                "owner": params.owner,
-                "blocked_by": params.blocked_by,
-            }),
-        )
-        .await
+        let mut args = serde_json::json!({
+            "subject": params.subject,
+            "description": params.description,
+            "owner": params.owner,
+            "blocked_by": params.blocked_by,
+            "kind": params.kind,
+            "task_class": params.task_class,
+            "requires_review": params.requires_review,
+            "exclusive_resource": params.exclusive_resource,
+            "contract": params.contract,
+        });
+        if let Some(obj) = args.as_object_mut() {
+            obj.retain(|_, v| !v.is_null());
+        }
+        self.forward_to_tcp("team_task_create", &args).await
     }
 
     #[tool(
@@ -365,17 +425,41 @@ impl TeamStdioServer {
         description = "Update an existing task on the team task board."
     )]
     async fn task_update(&self, Parameters(params): Parameters<TaskUpdateParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_task_update",
-            &serde_json::json!({
-                "task_id": params.task_id,
-                "status": params.status,
-                "description": params.description,
-                "owner": params.owner,
-                "blocked_by": params.blocked_by,
-            }),
-        )
-        .await
+        let mut args = serde_json::json!({
+            "task_id": params.task_id,
+            "status": params.status,
+            "description": params.description,
+            "owner": params.owner,
+            "blocked_by": params.blocked_by,
+            "kind": params.kind,
+            "task_class": params.task_class,
+            "requires_review": params.requires_review,
+            "exclusive_resource": params.exclusive_resource,
+            "contract": params.contract,
+            "result_markdown": params.result_markdown,
+        });
+        if let Some(obj) = args.as_object_mut() {
+            obj.retain(|_, v| !v.is_null());
+        }
+        self.forward_to_tcp("team_task_update", &args).await
+    }
+
+    #[tool(
+        name = "team_run_check",
+        description = "Run a build, test, or check command asynchronously in the background without polling. End your turn after calling this; the runtime wakes you once on exit with the exit code, full log path, and bounded output tail."
+    )]
+    async fn run_check(&self, Parameters(params): Parameters<RunCheckParams>) -> CallToolResult {
+        let mut args = serde_json::json!({
+            "command": params.command,
+            "cwd": params.cwd,
+            "exclusive_resource": params.exclusive_resource,
+            "timeout_secs": params.timeout_secs,
+            "tail_lines": params.tail_lines,
+        });
+        if let Some(obj) = args.as_object_mut() {
+            obj.retain(|_, v| !v.is_null());
+        }
+        self.forward_to_tcp("team_run_check", &args).await
     }
 
     #[tool(
@@ -871,7 +955,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 13, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 14, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()

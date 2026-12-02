@@ -51,6 +51,12 @@ pub struct UpdateTaskParams {
     pub owner: Option<String>,
     pub blocked_by: Option<String>,
     pub metadata: Option<String>,
+    pub kind: Option<String>,
+    pub task_class: Option<String>,
+    pub requires_review: Option<bool>,
+    pub exclusive_resource: Option<String>,
+    pub contract: Option<String>,
+    pub result_path: Option<String>,
 }
 
 /// Data access abstraction for team collaboration tables.

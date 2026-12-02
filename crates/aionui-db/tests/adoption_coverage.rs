@@ -27,6 +27,7 @@ const PARENT_SCOPED: &[(&str, &str, &str)] = &[
     ("mailbox", "team_id", "teams"),
     ("messages", "conversation_id", "conversations"),
     ("team_tasks", "team_id", "teams"),
+    ("team_turn_usage", "team_id", "teams"),
 ];
 
 /// Deliberately machine-global tables — adoption must NOT touch them.

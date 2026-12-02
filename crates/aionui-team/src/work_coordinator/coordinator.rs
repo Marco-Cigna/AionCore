@@ -834,6 +834,7 @@ impl SlotWorkCoordinator {
             slot.remove_queued(intent_id);
         }
         slot.active = None;
+        slot.delivery_failure_notified = false;
         for message_id in &ack_message_ids {
             slot.delivery_failure_counts.remove(message_id);
         }

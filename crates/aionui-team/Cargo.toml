@@ -9,6 +9,7 @@ aionui-db.workspace = true
 aionui-project.workspace = true
 aionui-api-types.workspace = true
 aionui-realtime.workspace = true
+aionui-runtime.workspace = true
 aionui-ai-agent.workspace = true
 aionui-team-prompts.workspace = true
 aionui-auth.workspace = true

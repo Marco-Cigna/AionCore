@@ -474,6 +474,12 @@ mod tests {
             blocked_by: Vec::new(),
             blocks: Vec::new(),
             metadata: None,
+            kind: None,
+            task_class: None,
+            requires_review: false,
+            exclusive_resource: None,
+            contract: None,
+            result_path: None,
             created_at,
             updated_at,
         }

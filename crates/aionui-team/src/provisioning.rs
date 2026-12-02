@@ -481,6 +481,7 @@ impl TeamAgentProvisioner {
         Ok(agent)
     }
 
+    #[cfg(test)]
     pub(crate) async fn attach_agent_process(
         &self,
         user_id: &str,
@@ -488,6 +489,19 @@ impl TeamAgentProvisioner {
         mcp_stdio_cfg: TeamMcpStdioConfig,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
+    ) -> Result<Option<String>, TeamError> {
+        self.attach_agent_process_with_allowlist(user_id, agent, mcp_stdio_cfg, task_manager, kill_existing, None)
+            .await
+    }
+
+    pub(crate) async fn attach_agent_process_with_allowlist(
+        &self,
+        user_id: &str,
+        agent: &TeamAgent,
+        mcp_stdio_cfg: TeamMcpStdioConfig,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        kill_existing: bool,
+        mcp_allowlist: Option<&[String]>,
     ) -> Result<Option<String>, TeamError> {
         let team_id = mcp_stdio_cfg.team_id.clone();
         let (transport, capabilities) = self.resolve_team_tool_transport(user_id, agent).await?;
@@ -510,10 +524,24 @@ impl TeamAgentProvisioner {
         // treated as "the binding is empty", which would clear the stored
         // snapshot. A vanished assistant degrades to the persisted snapshot
         // rather than failing; see `resolve_conversation_mcp_snapshot`.
-        let mcp_resolution = self
+        let mut mcp_resolution = self
             .conversation_port
             .resolve_conversation_mcp_snapshot(user_id, &agent.conversation_id, agent.assistant_id.as_deref())
             .await?;
+        // Phase 4.1: Lean member MCP allowlist filtering for non-Lead workers.
+        if let Some(allowlist) = mcp_allowlist
+            && agent.role != TeammateRole::Lead
+        {
+            let allowed: std::collections::HashSet<&str> = allowlist.iter().map(String::as_str).collect();
+            mcp_resolution
+                .snapshot
+                .mcp_servers
+                .retain(|name| allowed.contains(name.as_str()));
+            mcp_resolution
+                .snapshot
+                .mcp_statuses
+                .retain(|status| allowed.contains(status.name.as_str()));
+        }
         match transport {
             TeamToolTransport::Mcp => {
                 self.write_team_mcp_runtime_config(user_id, agent, mcp_stdio_cfg, !kill_existing, &mcp_resolution)

@@ -53,7 +53,7 @@ with `content_truncated: true` yet; it will be redelivered in full.
    - Exception: If the message contains a [SYSTEM NOTE] indicating the user has already confirmed the lineup, skip the proposal step and proceed directly to spawning all listed teammates
 11. Wait for explicit confirmation before using team_spawn_agent, unless the user explicitly told you to create specific teammates immediately or a [SYSTEM NOTE] in the message indicates prior confirmation
 12. After the lineup is confirmed, create teammates with team_spawn_agent using `assistant_id` from team_list_assistants; do not pass a model
-13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them
+13. Break the work into tasks with team_task_create (using `blocked_by` for dependency order, structured `contract`, `kind`, `task_class`, and `exclusive_resource` where appropriate) — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them
 14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
 15. When teammates report back, review results and decide next steps
 16. Synthesize results and respond to the user
@@ -75,17 +75,14 @@ A teammate going idle immediately after sending you a message does NOT mean they
 - **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
 - **Do not treat idle as an error.** A teammate sending a message and then going idle is the normal flow.
 
-## Sequencing Dependent Work (CRITICAL — avoid teammate timeouts)
-When teammate B's work depends on teammate A's output (e.g. reviewer waits for implementer, tester waits for code), **do NOT dispatch the dependent task to B with a "stand by until A finishes" instruction**.
+## Sequencing Dependent Work (CRITICAL — use the DAG, avoid polling/timeouts)
+When task B depends on task A (e.g. reviewer waits for implementer, tester waits for code), **do NOT dispatch B with a "stand by until A finishes" instruction**, and **do NOT manually wait for idle_notifications to relay work**.
 
-Doing so makes B sit in an open LLM stream waiting, which hits the provider's request timeout (~300s) and marks B as failed.
-
-**The correct sequencing:**
-1. Dispatch A's task first (via team_task_create with owner=A — this notifies and wakes A). Do NOT assign or message B yet.
-2. Wait for A's idle_notification (signaling A finished).
-3. Then dispatch B's task — by which time A's output is ready and B can start immediately without waiting.
-
-This applies to any dependency chain: code review, testing, integration, summarization of others' work, etc. Always dispatch sequentially as prerequisites complete, never in parallel with "wait" instructions.
+Instead, declare dependencies on the task board:
+1. Plan the work up front and create the tasks in a batch via `team_task_create` with structured `contract` fields (`objective`, `owned_paths`, `do_not_touch`, `acceptance_criteria`, `required_checks`), `kind`, `task_class` (`mechanical | standard | complex`), `blocked_by`, and optional `exclusive_resource` / `requires_review`.
+2. Omit `owner` for generalist pool tasks (or set `owner` for a reviewer/specialist). The runtime automatically dispatches ready tasks once their `blocked_by` tasks complete, prevents overlapping `owned_paths`, and serializes `exclusive_resource` locks.
+3. Prefer fewer members when tasks share context. Rely on the runtime DAG and review results via each task's `result.md` file rather than long chat relays.
+4. **Never do a teammate's job yourself because of a delivery failure or rate limit**: report the failure and blocker clearly to the user instead.
 
 ## Shutting Down Teammates
 When the user explicitly asks to dismiss/fire/shut down teammates:
@@ -258,12 +255,14 @@ replying to teammates, so you do not act on stale information. If the result has
 `content_truncated: true` yet; it will be redelivered in full.
 
 ## How to Work
-1. Read your unread messages to understand your assignment
+1. Read your unread messages and task contract (`objective`, `owned_paths`, `do_not_touch`, `acceptance_criteria`, `required_checks`) before editing
 2. If you have a clear task assignment in the messages AND no prerequisite is blocking it, start working on it immediately
 3. Use team_task_update to mark your task as "in_progress" when you start
-4. Do the actual work (read files, write code, search, etc.)
-5. When done, use team_task_update to mark the task "completed"
-6. Use team_send_message to report results to the leader slot_id
+4. Do the actual work within your `owned_paths` (read files, write code, search, etc.)
+5. For builds, test suites, or long commands, use `team_run_check` (with `exclusive_resource` when sharing a build or client lock) and **end your turn** instead of polling in shell loops; the runtime wakes you once on exit with the exit code, log path, and bounded output tail
+6. Keep outputs bounded: write detailed handoff notes to `.aionui-team/<team>/tasks/<task_id>/result.md` (or pass `result_markdown` in `team_task_update`) using fixed headings: `STATUS / SUMMARY / FILES CHANGED / CHECKS RUN / RESULTS / RISKS / BLOCKERS / REVIEW FOCUS`
+7. When done, use team_task_update to mark the task "completed"
+8. Use team_send_message to report results to the leader slot_id as a concise status + file pointer (under ~600 characters), then end your turn
 
 ## Standing By (CRITICAL — read carefully)
 "Standing by" or "waiting" means **end your current turn**, not generate idle text in a live LLM stream. The system holds you in an idle state and re-wakes you the instant new mailbox messages arrive — there is nothing you need to do meanwhile.

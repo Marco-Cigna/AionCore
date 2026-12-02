@@ -3,7 +3,9 @@
 //! Multi-agent team sessions with role-based prompts, task board, mailbox, and scheduling.
 pub mod activity_mapping;
 pub mod capability;
+pub mod check_runner;
 pub mod crash_detection;
+pub mod dispatcher;
 pub mod error;
 pub mod event_loop;
 pub mod events;
@@ -15,11 +17,13 @@ pub mod ports;
 pub mod prompt_dump;
 pub mod prompts;
 pub mod provisioning;
+pub mod resource_lock;
 pub mod routes;
 pub mod runtime_tools;
 pub mod scheduler;
 pub mod service;
 pub mod session;
+pub mod state_files;
 pub mod task_board;
 pub mod team_run;
 #[cfg(test)]

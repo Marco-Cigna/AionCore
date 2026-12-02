@@ -208,6 +208,7 @@ pub(crate) enum TeamCommand {
     SendMessage,
     InterruptAgent,
     Task(TeamTaskArgs),
+    RunCheck,
     ListAssistants,
     DescribeAssistant,
     SpawnAgent,

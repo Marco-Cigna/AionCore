@@ -13,10 +13,12 @@ use aionui_api_types::{
     AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
     GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
     SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
-    SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamEfficiencySettings, TeamInterruptAgentResponse, TeamListResponse,
-    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
-    TeamUsageSummaryResponse, UpdateTeamEfficiencySettingsRequest,
+    SetModelRequest, SwitchLeadProviderRequest, SwitchLeadProviderResponse, TeamActivityPageResponse,
+    TeamAgentResponse, TeamContextResetAvailability, TeamContextResetResponse, TeamEfficiencySettings,
+    TeamHandoffRequest, TeamHandoffResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse,
+    TeamPauseStateResponse, TeamResourceLockStatus, TeamResponse, TeamRunAckResponse, TeamRunStateResponse,
+    TeamSleepAgentResponse, TeamTaskResponse, TeamTaskResultResponse, TeamUsageSummaryResponse,
+    UpdateTeamEfficiencySettingsRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -190,6 +192,13 @@ pub fn team_routes(state: TeamRouterState) -> Router {
             "/api/teams/{id}/efficiency-settings",
             get(get_efficiency_settings).patch(update_efficiency_settings),
         )
+        .route("/api/teams/{id}/pause", post(pause_team))
+        .route("/api/teams/{id}/resume", post(resume_team))
+        .route("/api/teams/{id}/locks", get(list_resource_locks))
+        .route("/api/teams/{id}/tasks/{task_id}/result", get(get_task_result))
+        .route("/api/teams/{id}/lead/switch-provider", post(switch_lead_provider))
+        .route("/api/teams/{id}/agents/{slot_id}/handoff", post(handoff_agent))
+        .route("/api/teams/{id}/agents/{slot_id}/sleep", post(sleep_agent))
         .route("/api/teams/{id}/name", axum::routing::patch(rename_team))
         .route("/api/teams/{id}/agents", post(add_agent))
         .route("/api/teams/{id}/agents/{slot_id}", axum::routing::delete(remove_agent))
@@ -713,6 +722,76 @@ async fn update_efficiency_settings(
     let Json(req) = body.map_err(ApiError::from)?;
     let settings = state.service.update_efficiency_settings(&user.id, &id, req).await?;
     Ok(Json(ApiResponse::ok(settings)))
+}
+
+async fn handoff_agent(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Option<Json<TeamHandoffRequest>>,
+) -> Result<Json<ApiResponse<TeamHandoffResponse>>, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = state
+        .service
+        .handoff_agent(&user.id, &params.id, &params.slot_id, req)
+        .await?;
+    Ok(Json(ApiResponse::ok(res)))
+}
+
+async fn sleep_agent(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+) -> Result<Json<ApiResponse<TeamSleepAgentResponse>>, ApiError> {
+    let res = state.service.sleep_agent(&user.id, &params.id, &params.slot_id).await?;
+    Ok(Json(ApiResponse::ok(res)))
+}
+
+async fn pause_team(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamPauseStateResponse>>, ApiError> {
+    let res = state.service.pause_team(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(res)))
+}
+
+async fn resume_team(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamPauseStateResponse>>, ApiError> {
+    let res = state.service.resume_team(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(res)))
+}
+
+async fn list_resource_locks(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Vec<TeamResourceLockStatus>>>, ApiError> {
+    let locks = state.service.list_resource_locks(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(locks)))
+}
+
+async fn get_task_result(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, task_id)): Path<(String, String)>,
+) -> Result<Json<ApiResponse<TeamTaskResultResponse>>, ApiError> {
+    let res = state.service.get_task_result(&user.id, &id, &task_id).await?;
+    Ok(Json(ApiResponse::ok(res)))
+}
+
+async fn switch_lead_provider(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<SwitchLeadProviderRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<SwitchLeadProviderResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let res = state.service.switch_lead_provider(&user.id, &id, req).await?;
+    Ok(Json(ApiResponse::ok(res)))
 }
 
 #[cfg(test)]

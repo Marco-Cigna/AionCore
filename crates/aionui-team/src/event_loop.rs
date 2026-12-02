@@ -217,12 +217,41 @@ async fn execute_and_finalize(
     input: WakeInput,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> ExecuteResult {
+    ctx.session.clear_slot_idle(&ctx.slot_id);
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
 
+    let agent_role = input.agent_role;
     let agent_backend = input.agent_backend.clone();
     let agent_model = input.agent_model.clone();
     let active_task_id = input.active_task_id.clone();
+
+    // Phase 2.1: task-scoped sessions — when a non-Lead worker switches to a
+    // different task_id (or backend/model), reset its backend context anchor
+    // before running the new task turn so old task history is not replayed.
+    if agent_role != crate::types::TeammateRole::Lead
+        && let Some(ref tid) = active_task_id
+        && ctx.session.efficiency_settings().task_scoped_sessions
+        && ctx.session.check_and_update_task_session_fingerprint(
+            &ctx.slot_id,
+            tid,
+            &agent_backend,
+            agent_model.as_deref().unwrap_or(""),
+        )
+        && let Some(service) = ctx.session.service_upgrade()
+        && let Err(error) = service
+            .reset_worker_context_for_new_task(&ctx.user_id, &ctx.team_id, &ctx.slot_id)
+            .await
+    {
+        warn!(
+            team_id = %ctx.team_id,
+            slot_id = %ctx.slot_id,
+            task_id = %tid,
+            %error,
+            "task-scoped context reset failed (continuing with existing session)"
+        );
+    }
+
     let started_at = now_ms();
 
     let files = input
@@ -456,6 +485,52 @@ async fn execute_and_finalize(
 
     if should_finalize_idle {
         finalize_scheduler_turn(ctx).await;
+        ctx.session.record_slot_idle_now(&ctx.slot_id);
+
+        if let Some(service) = ctx.session.service_upgrade() {
+            // Phase 2.2: automatic context-budget handoff rotation when context_size
+            // crosses the configured threshold (`min(percent * window, max_tokens)`).
+            let eff = ctx.session.efficiency_settings();
+            if outcome.status.is_success()
+                && !is_cancelled
+                && eff.auto_rotate_on_budget
+                && let Some(context_size) = outcome.usage.as_ref().and_then(|u| u.context_size)
+            {
+                let threshold = eff.context_rotation_threshold(outcome.usage.as_ref().and_then(|u| u.context_window));
+                if let Some(threshold) = threshold
+                    && threshold > 0
+                    && context_size >= threshold
+                    && ctx.session.try_claim_auto_handoff(&ctx.slot_id)
+                {
+                    let svc = Arc::clone(&service);
+                    let team_id = ctx.team_id.clone();
+                    let slot_id = ctx.slot_id.clone();
+                    let session = Arc::clone(&ctx.session);
+                    tokio::spawn(async move {
+                        if let Err(error) = svc.trigger_auto_handoff(&team_id, &slot_id, "context_budget").await {
+                            warn!(team_id = %team_id, slot_id = %slot_id, %error, "automatic context-budget handoff failed");
+                        }
+                        session.release_auto_handoff(&slot_id);
+                    });
+                }
+            }
+
+            // Phase 3.1: auto-dispatch newly ready tasks once a slot becomes idle.
+            if outcome.status.is_success() && !is_cancelled {
+                let _ = service.try_auto_dispatch_team(&ctx.team_id).await;
+            }
+
+            // Phase 4.3: put workers that have been idle past `worker_idle_timeout_secs` to sleep.
+            if eff.worker_idle_timeout_secs > 0 {
+                let stale_slots = ctx.session.idle_slots_exceeding(eff.worker_idle_timeout_secs);
+                for stale_slot in stale_slots {
+                    if stale_slot == ctx.slot_id {
+                        continue;
+                    }
+                    let _ = service.sleep_agent(&ctx.user_id, &ctx.team_id, &stale_slot).await;
+                }
+            }
+        }
     }
     ExecuteResult::ContinueDraining
 }
