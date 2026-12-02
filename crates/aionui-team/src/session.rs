@@ -159,6 +159,11 @@ pub struct TeamSession {
     last_idle_at: DashMap<String, i64>,
     /// Dedup guard so concurrent context-budget triggers don't double-rotate a slot.
     auto_handoff_in_flight: DashMap<String, bool>,
+    /// Serializes runtime DAG auto-dispatch for this team. Dispatch is triggered
+    /// concurrently from task tools and every member's turn end; holding this
+    /// while selecting and claiming keeps two passes from planning on the same
+    /// board snapshot.
+    dispatch_lock: tokio::sync::Mutex<()>,
     /// Set after the session lifecycle performs its system recovery mailbox scan.
     /// Written by `try_start_recovery_drain` and read by later scan attempts so
     /// ordinary event-loop notifications cannot repeatedly create recovery runs.
@@ -284,6 +289,7 @@ impl TeamSession {
             pending_handoff_state: DashMap::new(),
             last_idle_at: DashMap::new(),
             auto_handoff_in_flight: DashMap::new(),
+            dispatch_lock: tokio::sync::Mutex::new(()),
             recovery_scan_completed: AtomicBool::new(false),
         })
     }
@@ -1934,6 +1940,10 @@ impl TeamSession {
 
     pub fn resource_locks(&self) -> &Arc<TeamResourceLocks> {
         &self.resource_locks
+    }
+
+    pub(crate) fn dispatch_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.dispatch_lock
     }
 
     pub fn set_pending_handoff_state(&self, slot_id: &str, markdown: String) {

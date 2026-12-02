@@ -58,7 +58,7 @@ use crate::session::{
 use crate::team_run::TeamRunManager;
 use crate::types::{Team, TeamAgent, TeamTask, TeammateRole};
 use crate::work_coordinator::{
-    McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartRejection,
+    McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartGate, RuntimeRestartRejection,
 };
 use crate::work_source::WorkSource;
 use crate::workspace::validate_create_workspace_path;
@@ -3366,9 +3366,111 @@ impl TeamSessionService {
     // M2–M4 Team Efficiency Orchestration APIs
     // -----------------------------------------------------------------------
 
-    /// Phase 2.2: Save a clean `state.md` handoff for ANY member (Lead or
-    /// teammate), archive the previous handoff, clear the backend context
-    /// anchor, and restart the member runtime cleanly.
+    /// Blocks new work on a member and reserves its runtime for a rebuild, using
+    /// the same guard pair as `clear_agent_context` (restart gate + runtime
+    /// lease), so no turn can start between the "is it idle?" check and the kill.
+    ///
+    /// Queued mail is allowed: it stays in the mailbox and is delivered to the
+    /// rebuilt runtime. With `force_now`, an in-flight turn is cancelled first and
+    /// this waits (bounded) for it to wind down. On error nothing has changed.
+    async fn gate_member_rebuild(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        session: &TeamSession,
+        agent: &TeamAgent,
+        force_now: bool,
+        cancel_reason: &'static str,
+    ) -> Result<(RuntimeRestartGate, AttachLease), TeamError> {
+        const FORCE_REBUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+        let slot_id = agent.slot_id.as_str();
+        let busy_error = || TeamError::MemberBusy {
+            team_id: team_id.to_owned(),
+            slot_id: slot_id.to_owned(),
+            conversation_id: agent.conversation_id.clone(),
+        };
+        let removing_error = || TeamError::InvalidRequest(format!("team member runtime is being removed: {slot_id}"));
+
+        let deadline = tokio::time::Instant::now() + FORCE_REBUILD_WAIT;
+        let mut cancel_sent = false;
+        let gate = loop {
+            // Queued work may stay queued (it survives the rebuild); only an
+            // active turn blocks the gate.
+            match session.work_coordinator().begin_mcp_runtime_restart(slot_id) {
+                Ok(gate) => break gate,
+                Err(RuntimeRestartRejection::Busy) if force_now && tokio::time::Instant::now() < deadline => {
+                    if !cancel_sent
+                        && let Some(snapshot) = session.work_coordinator().slot_snapshot(slot_id)
+                        && let Some(batch) = snapshot.active_batch
+                    {
+                        cancel_sent = true;
+                        if let Some(turn_id) = snapshot.active_turn_id {
+                            let _ = self
+                                .cancellation_port
+                                .cancel_agent_turn(user_id, &agent.conversation_id, &turn_id)
+                                .await;
+                        }
+                        session.work_coordinator().cancel_batch(&batch, cancel_reason);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(RuntimeRestartRejection::Busy) => return Err(busy_error()),
+                Err(RuntimeRestartRejection::Removing) => return Err(removing_error()),
+                Err(RuntimeRestartRejection::SessionStopped) => {
+                    return Err(TeamError::SessionNotFound(team_id.to_owned()));
+                }
+            }
+        };
+
+        let lease = match session.member_runtimes().reserve_restart(slot_id) {
+            ReserveAttach::Start(lease) => lease,
+            ReserveAttach::Join(_) | ReserveAttach::AlreadyReady => {
+                session.work_coordinator().abort_runtime_restart(slot_id, &gate);
+                return Err(busy_error());
+            }
+            ReserveAttach::Removing(_) => {
+                session.work_coordinator().abort_runtime_restart(slot_id, &gate);
+                return Err(removing_error());
+            }
+            ReserveAttach::SessionStopped => {
+                session.work_coordinator().abort_runtime_restart(slot_id, &gate);
+                return Err(TeamError::SessionNotFound(team_id.to_owned()));
+            }
+        };
+        Ok((gate, lease))
+    }
+
+    /// Rejects members whose backend cannot drop its resume anchor (context
+    /// reset is ACP-only). Rotating such a member would kill and restart it but
+    /// replay the same history, so it is refused instead.
+    async fn require_context_reset_support(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        agent: &TeamAgent,
+    ) -> Result<(), TeamError> {
+        if self
+            .conversation_port
+            .supports_context_reset(user_id, &agent.conversation_id)
+            .await?
+        {
+            return Ok(());
+        }
+        Err(TeamError::MemberUnsupported {
+            team_id: team_id.to_owned(),
+            slot_id: agent.slot_id.clone(),
+            conversation_id: agent.conversation_id.clone(),
+            backend: agent.backend.clone(),
+        })
+    }
+
+    /// Phase 2.2: Save a clean `state.md` handoff for a member, archive the
+    /// previous handoff, clear the backend context anchor, and restart the
+    /// member runtime cleanly.
+    ///
+    /// The Lead can be rotated here only by an explicit user request; automatic
+    /// context-budget rotation never targets the Lead (see
+    /// [`Self::trigger_auto_handoff`]).
     pub async fn handoff_agent(
         &self,
         user_id: &str,
@@ -3383,27 +3485,7 @@ impl TeamSessionService {
             .find(|a| a.slot_id == slot_id)
             .cloned()
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
-
-        let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
-        if let Some(ref sess) = session
-            && let Some(snapshot) = sess.work_coordinator().slot_snapshot(slot_id)
-            && let Some(batch) = snapshot.active_batch
-        {
-            if !req.force_now {
-                return Err(TeamError::MemberBusy {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id.clone(),
-                });
-            }
-            if let Some(turn_id) = snapshot.active_turn_id {
-                let _ = self
-                    .cancellation_port
-                    .cancel_agent_turn(user_id, &agent.conversation_id, &turn_id)
-                    .await;
-            }
-            sess.work_coordinator().cancel_batch(&batch, "handoff_force_now");
-        }
+        self.require_context_reset_support(user_id, team_id, &agent).await?;
 
         let tasks = self
             .repo
@@ -3412,7 +3494,7 @@ impl TeamSessionService {
             .into_iter()
             .filter_map(|row| TeamTask::from_row(&row).ok())
             .collect::<Vec<_>>();
-        let unread = self
+        let recent_messages = self
             .repo
             .list_messages_by_team(team_id, 50)
             .await
@@ -3421,7 +3503,6 @@ impl TeamSessionService {
             .filter(|m| m.to_agent_id == slot_id)
             .filter_map(|row| crate::types::MailboxMessage::from_row(&row))
             .collect::<Vec<_>>();
-
         let reason = req.reason.as_deref().unwrap_or("manual_handoff");
         let markdown = crate::state_files::render_handoff_state_md(
             &team.name,
@@ -3429,37 +3510,57 @@ impl TeamSessionService {
             team_id,
             &agent,
             &tasks,
-            &unread,
+            &recent_messages,
             reason,
             req.summary.as_deref(),
         );
+
+        let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
+        // Gate before touching anything so a failure leaves the member as it was.
+        let rebuild = match session.as_deref() {
+            Some(sess) => Some(
+                self.gate_member_rebuild(user_id, team_id, sess, &agent, req.force_now, "handoff_force_now")
+                    .await?,
+            ),
+            None => None,
+        };
+
         let (state_path, archived_path) =
-            crate::state_files::write_member_state_md(&team.workspace, team_id, slot_id, &markdown)
-                .map_err(|e| TeamError::InvalidRequest(format!("failed to write state.md: {e}")))?;
+            match crate::state_files::write_member_state_md(&team.workspace, team_id, slot_id, &markdown) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    if let (Some(sess), Some((gate, _))) = (session.as_deref(), rebuild.as_ref()) {
+                        sess.work_coordinator().abort_runtime_restart(slot_id, gate);
+                    }
+                    return Err(TeamError::InvalidRequest(format!("failed to write state.md: {error}")));
+                }
+            };
         let state_path_str = state_path.to_string_lossy().into_owned();
         let archived_path_str = archived_path.map(|p| p.to_string_lossy().into_owned());
 
         self.task_manager
             .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamContextReset))
             .await;
-        let _ = self
+        let anchor_result = self
             .conversation_port
             .clear_context_anchor(user_id, &agent.conversation_id)
             .await;
 
         let mut runtime_status = TeamContextResetRuntimeStatus::Ready;
         let mut session_rotated = false;
-        if let Some(sess) = session {
-            sess.clear_wake_board_snapshot(slot_id);
-            sess.clear_delivery_failure_notified(slot_id);
-            sess.clear_task_session_fingerprint(slot_id);
-            sess.set_pending_handoff_state(slot_id, markdown);
-            let _ = sess.scheduler().require_role_prompt(slot_id).await;
-            session_rotated = true;
+        if let (Some(sess), Some((_gate, lease))) = (session, rebuild) {
+            if matches!(anchor_result, Ok(true)) {
+                sess.clear_wake_board_snapshot(slot_id);
+                sess.clear_delivery_failure_notified(slot_id);
+                sess.clear_task_session_fingerprint(slot_id);
+                sess.set_pending_handoff_state(slot_id, markdown);
+                let _ = sess.scheduler().require_role_prompt(slot_id).await;
+                session_rotated = true;
+            }
 
-            if let Some(service) = self.self_ref.upgrade()
-                && let ReserveAttach::Start(lease) = sess.member_runtimes().reserve_restart(slot_id)
-            {
+            // Always re-attach: the runtime was killed above, and the lease is
+            // what lifts the restart gate again.
+            if let Some(service) = self.self_ref.upgrade() {
                 self.broadcast_agent_runtime_status(user_id, team_id, &agent, TeamAgentRuntimeStatus::Pending, None);
                 let outcome = attach_member_runtime_after_kill(
                     service,
@@ -3474,13 +3575,31 @@ impl TeamSessionService {
                 if !matches!(outcome, AttachOutcome::Ready) {
                     runtime_status = TeamContextResetRuntimeStatus::Failed;
                 }
+            } else {
+                runtime_status = TeamContextResetRuntimeStatus::Failed;
             }
-            let _ = sess
-                .project_team_system_divider(
-                    slot_id,
-                    format!("Context rotated for {} · handoff saved to {state_path_str}", agent.name),
-                )
-                .await;
+            if session_rotated {
+                let _ = sess
+                    .project_team_system_divider(
+                        slot_id,
+                        format!("Context rotated for {} · handoff saved to {state_path_str}", agent.name),
+                    )
+                    .await;
+            }
+        }
+
+        match anchor_result {
+            Err(error) => {
+                warn!(team_id, slot_id, %error, "team member handoff could not clear the context anchor");
+                return Err(error);
+            }
+            Ok(false) => {
+                warn!(team_id, slot_id, "team member handoff did not clear the context anchor");
+                return Err(TeamError::InvalidRequest(
+                    "handoff saved, but the member's context could not be cleared".into(),
+                ));
+            }
+            Ok(true) => {}
         }
 
         info!(
@@ -3503,6 +3622,11 @@ impl TeamSessionService {
 
     /// Background trigger called by the event loop when a slot crosses its
     /// configured context budget threshold (Phase 2.2).
+    ///
+    /// Never rotates the Lead: its context is the user's conversation, and the
+    /// existing context-reset path deliberately refuses to target it. Members
+    /// that cannot reset context, or that picked up new work in the meantime,
+    /// are skipped quietly; the check runs again at their next turn end.
     pub(crate) async fn trigger_auto_handoff(
         &self,
         team_id: &str,
@@ -3510,7 +3634,25 @@ impl TeamSessionService {
         reason: &str,
     ) -> Result<(), TeamError> {
         let user_id = self.team_owner_user_id(team_id).await?;
-        let _ = self
+        let team = self.load_owned_team(&user_id, team_id).await?;
+        let Some(agent) = team.agents.iter().find(|a| a.slot_id == slot_id) else {
+            return Ok(());
+        };
+        if agent.role == TeammateRole::Lead {
+            return Ok(());
+        }
+        if !self
+            .conversation_port
+            .supports_context_reset(&user_id, &agent.conversation_id)
+            .await?
+        {
+            debug!(
+                team_id,
+                slot_id, "automatic handoff skipped: backend cannot reset context"
+            );
+            return Ok(());
+        }
+        match self
             .handoff_agent(
                 &user_id,
                 team_id,
@@ -3521,12 +3663,23 @@ impl TeamSessionService {
                     force_now: false,
                 },
             )
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(TeamError::MemberBusy { .. }) => {
+                debug!(team_id, slot_id, "automatic handoff deferred: member started new work");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Phase 2.1: Reset a worker's backend context anchor between tasks so
     /// unrelated task histories don't bleed across task boundaries.
+    ///
+    /// Runs inside the worker's own event loop just before its next turn, so no
+    /// other turn can start on the slot meanwhile. Skips the Lead and backends
+    /// that cannot reset context (killing those would only replay the history).
     pub(crate) async fn reset_worker_context_for_new_task(
         &self,
         user_id: &str,
@@ -3536,6 +3689,17 @@ impl TeamSessionService {
         let session = self.published_session(team_id)?;
         let agent = session.scheduler().get_agent(slot_id).await?;
         if agent.role == TeammateRole::Lead {
+            return Ok(());
+        }
+        if !self
+            .conversation_port
+            .supports_context_reset(user_id, &agent.conversation_id)
+            .await?
+        {
+            debug!(
+                team_id,
+                slot_id, "task-scoped reset skipped: backend cannot reset context"
+            );
             return Ok(());
         }
         self.task_manager
@@ -3667,10 +3831,24 @@ impl TeamSessionService {
 
     /// Phase 3.1 / 3.2 / 3.5: Deterministically assign ready, unassigned tasks
     /// to idle worker slots without waking the Lead.
+    ///
+    /// Each task is delivered at most once:
+    /// - passes are serialized per team by the session dispatch lock, so two
+    ///   concurrent triggers never plan from the same board snapshot;
+    /// - each task is claimed with an atomic `pending + unowned -> in_progress`
+    ///   update, so a task that was claimed or assigned elsewhere in the meantime
+    ///   is skipped instead of being sent again;
+    /// - owned tasks are never auto-dispatched (the task tools already notify
+    ///   their owner), see [`crate::dispatcher::select_ready_dispatch_assignments`].
     pub(crate) async fn try_auto_dispatch_team(&self, team_id: &str) -> Result<usize, TeamError> {
         let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) else {
             return Ok(0);
         };
+        if !Self::auto_dispatch_enabled(&session) {
+            return Ok(0);
+        }
+        let _dispatch_guard = session.dispatch_lock().lock().await;
+        // Settings may have changed (pause) while waiting for the lock.
         let settings = session.efficiency_settings();
         if !settings.auto_dispatch || settings.paused {
             return Ok(0);
@@ -3703,6 +3881,27 @@ impl TeamSessionService {
             {
                 continue;
             }
+
+            let updated_task = match session
+                .scheduler()
+                .claim_pending_task(&assignment.task_id, &assignment.target_slot_id)
+                .await
+            {
+                Ok(Some(task)) => task,
+                Ok(None) => {
+                    debug!(
+                        team_id,
+                        task_id = %assignment.task_id,
+                        "auto-dispatch skipped task already claimed, assigned, or no longer pending"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    warn!(team_id, task_id = %assignment.task_id, %error, "auto-dispatch task claim failed");
+                    continue;
+                }
+            };
+
             if let Some(ref model) = assignment.routed_model {
                 let current_model = agents
                     .iter()
@@ -3721,23 +3920,6 @@ impl TeamSessionService {
                         .await;
                 }
             }
-
-            let update = crate::task_board::TaskUpdate {
-                status: Some(crate::types::TaskStatus::InProgress),
-                owner: Some(assignment.target_slot_id.clone()),
-                ..Default::default()
-            };
-            let updated_task = match session
-                .scheduler()
-                .update_task_with_update(&assignment.task_id, &update)
-                .await
-            {
-                Ok(task) => task,
-                Err(error) => {
-                    warn!(team_id, task_id = %assignment.task_id, %error, "auto-dispatch task update failed");
-                    continue;
-                }
-            };
 
             let notice = format!(
                 "📋 Auto-dispatched task (#{}): {}{}",
@@ -3762,10 +3944,18 @@ impl TeamSessionService {
                     .await
             };
             if let Err(error) = deliver_res {
+                // Hand the task back so a later pass can offer it again; it was
+                // never delivered, so this cannot produce a duplicate.
+                let released = session
+                    .scheduler()
+                    .release_task_claim(&assignment.task_id, &assignment.target_slot_id)
+                    .await
+                    .unwrap_or(false);
                 warn!(
                     team_id,
                     task_id = %assignment.task_id,
                     slot_id = %assignment.target_slot_id,
+                    released,
                     %error,
                     "auto-dispatch worker wake failed"
                 );
@@ -3782,6 +3972,11 @@ impl TeamSessionService {
             );
         }
         Ok(dispatched)
+    }
+
+    fn auto_dispatch_enabled(session: &TeamSession) -> bool {
+        let settings = session.efficiency_settings();
+        settings.auto_dispatch && !settings.paused
     }
 
     /// Phase 3.4: List currently held named resource locks for the team.
@@ -3898,12 +4093,18 @@ impl TeamSessionService {
     /// Phase 7.3: Switch the Lead's backend/provider and/or model mid-project
     /// while preserving `lead_agent_id`, conversation timeline, task board, and
     /// mailbox via automatic `state.md` handoff.
+    ///
+    /// Ordered so a failure never leaves the Lead dead: everything that can be
+    /// validated or persisted is done while the old runtime still runs, new work
+    /// is gated before the kill, and once killed the Lead is always re-attached.
     pub async fn switch_lead_provider(
         &self,
         user_id: &str,
         team_id: &str,
         req: aionui_api_types::SwitchLeadProviderRequest,
     ) -> Result<aionui_api_types::SwitchLeadProviderResponse, TeamError> {
+        use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, session_mode_for_backend};
+
         let new_backend = req.backend.trim().to_owned();
         if new_backend.is_empty() {
             return Err(TeamError::InvalidRequest("backend must not be empty".into()));
@@ -3921,10 +4122,11 @@ impl TeamSessionService {
             .iter()
             .position(|a| a.role == TeammateRole::Lead)
             .ok_or_else(|| TeamError::AgentNotFound("no lead agent in team".into()))?;
-        let lead_slot_id = team.agents[lead_idx].slot_id.clone();
-        let lead_conversation_id = team.agents[lead_idx].conversation_id.clone();
-        let previous_backend = team.agents[lead_idx].backend.clone();
-        let previous_model = team.agents[lead_idx].model.clone();
+        let previous_lead = team.agents[lead_idx].clone();
+        let lead_slot_id = previous_lead.slot_id.clone();
+        let lead_conversation_id = previous_lead.conversation_id.clone();
+        let previous_backend = previous_lead.backend.clone();
+        let previous_model = previous_lead.model.clone();
         let new_model = req
             .model
             .as_deref()
@@ -3933,26 +4135,23 @@ impl TeamSessionService {
             .map(str::to_owned)
             .unwrap_or_else(|| previous_model.clone());
 
-        let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
-        if let Some(ref sess) = session
-            && let Some(snapshot) = sess.work_coordinator().slot_snapshot(&lead_slot_id)
-            && let Some(batch) = snapshot.active_batch
-        {
-            if !req.force_now {
-                return Err(TeamError::MemberBusy {
-                    team_id: team_id.to_owned(),
-                    slot_id: lead_slot_id.clone(),
-                    conversation_id: lead_conversation_id.clone(),
-                });
-            }
-            if let Some(turn_id) = snapshot.active_turn_id {
-                let _ = self
-                    .cancellation_port
-                    .cancel_agent_turn(user_id, &lead_conversation_id, &turn_id)
-                    .await;
-            }
-            sess.work_coordinator().cancel_batch(&batch, "lead_provider_switch");
+        // Validate the target backend before touching anything. Only the runtime
+        // config is patched (the conversation keeps its type), so the new backend
+        // must run on the same agent type as the current one.
+        let previous_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &previous_backend).await?;
+        let previous_type = agent_type_for_backend(previous_metadata.as_ref(), &previous_backend)?;
+        let new_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &new_backend).await?;
+        let new_type = agent_type_for_backend(new_metadata.as_ref(), &new_backend)?;
+        if new_type != previous_type {
+            return Err(TeamError::InvalidRequest(format!(
+                "cannot switch the Lead from {previous_backend} to {new_backend}: different agent types"
+            )));
         }
+        self.require_context_reset_support(user_id, team_id, &previous_lead)
+            .await?;
+        // The new CLI needs its own auto-approve mode id; keeping the old
+        // backend's id could leave the Lead waiting on a permission prompt.
+        let new_session_mode = session_mode_for_backend(&new_backend, new_type, new_metadata.as_ref());
 
         let tasks = self
             .repo
@@ -3961,7 +4160,7 @@ impl TeamSessionService {
             .into_iter()
             .filter_map(|row| TeamTask::from_row(&row).ok())
             .collect::<Vec<_>>();
-        let unread = self
+        let recent_messages = self
             .repo
             .list_messages_by_team(team_id, 50)
             .await
@@ -3977,30 +4176,54 @@ impl TeamSessionService {
             &team.name,
             &team.workspace,
             team_id,
-            &team.agents[lead_idx],
+            &previous_lead,
             &tasks,
-            &unread,
+            &recent_messages,
             &reason,
             None,
         );
-        let (state_path, _) =
-            crate::state_files::write_member_state_md(&team.workspace, team_id, &lead_slot_id, &markdown)
-                .map_err(|e| TeamError::InvalidRequest(format!("failed to write Lead handoff state.md: {e}")))?;
+
+        let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
+        let rebuild = match session.as_deref() {
+            Some(sess) => Some(
+                self.gate_member_rebuild(
+                    user_id,
+                    team_id,
+                    sess,
+                    &previous_lead,
+                    req.force_now,
+                    "lead_provider_switch",
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let abort_gate = || {
+            if let (Some(sess), Some((gate, _))) = (session.as_deref(), rebuild.as_ref()) {
+                sess.work_coordinator().abort_runtime_restart(&lead_slot_id, gate);
+            }
+        };
+
+        let state_path =
+            match crate::state_files::write_member_state_md(&team.workspace, team_id, &lead_slot_id, &markdown) {
+                Ok((path, _)) => path,
+                Err(error) => {
+                    abort_gate();
+                    return Err(TeamError::InvalidRequest(format!(
+                        "failed to write Lead handoff state.md: {error}"
+                    )));
+                }
+            };
         let state_path_str = state_path.to_string_lossy().into_owned();
 
-        // Persist updated Lead backend & model to team row + conversation config.
+        // Persist the new config while the old runtime is still alive; if any of
+        // this fails, roll back and leave the Lead untouched.
         team.agents[lead_idx].backend = new_backend.clone();
         team.agents[lead_idx].model = new_model.clone();
         let updated_lead = team.agents[lead_idx].clone();
-
-        self.task_manager
-            .kill_and_wait(&lead_conversation_id, Some(AgentKillReason::TeamContextReset))
-            .await;
-        let _ = self
+        let agents_json = serde_json::to_string(&team.agents)?;
+        if let Err(error) = self
             .conversation_port
-            .clear_context_anchor(user_id, &lead_conversation_id)
-            .await;
-        self.conversation_port
             .patch_runtime_config(
                 &lead_conversation_id,
                 serde_json::json!({
@@ -4008,31 +4231,77 @@ impl TeamSessionService {
                     "current_model_id": new_model,
                 }),
             )
-            .await?;
-        self.repo
-            .update_team(
-                user_id,
-                team_id,
-                &UpdateTeamParams {
-                    agents: Some(serde_json::to_string(&team.agents)?),
-                    ..Default::default()
-                },
-            )
-            .await?;
+            .await
+        {
+            abort_gate();
+            return Err(error);
+        }
+        let persisted = match self
+            .provisioner()
+            .update_session_mode_seed(&updated_lead, &new_session_mode)
+            .await
+        {
+            Ok(()) => self
+                .repo
+                .update_team(
+                    user_id,
+                    team_id,
+                    &UpdateTeamParams {
+                        agents: Some(agents_json),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(TeamError::from),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = persisted {
+            let previous_mode = session_mode_for_backend(&previous_backend, previous_type, previous_metadata.as_ref());
+            let _ = self
+                .conversation_port
+                .patch_runtime_config(
+                    &lead_conversation_id,
+                    serde_json::json!({
+                        "backend": previous_backend,
+                        "current_model_id": previous_model,
+                    }),
+                )
+                .await;
+            let _ = self
+                .provisioner()
+                .update_session_mode_seed(&previous_lead, &previous_mode)
+                .await;
+            abort_gate();
+            return Err(error);
+        }
+
+        // Point of no return: kill, clear the anchor, and always re-attach.
+        self.task_manager
+            .kill_and_wait(&lead_conversation_id, Some(AgentKillReason::TeamContextReset))
+            .await;
+        if let Err(error) = self
+            .conversation_port
+            .clear_context_anchor(user_id, &lead_conversation_id)
+            .await
+        {
+            warn!(team_id, slot_id = %lead_slot_id, %error, "lead switch could not clear the context anchor");
+        }
 
         let divider_message = format!("Lead switched to {new_backend} · {new_model} · handoff saved");
         let mut runtime_status = TeamContextResetRuntimeStatus::Ready;
-        if let Some(sess) = session {
-            sess.update_agent_backend_and_model(&lead_slot_id, &new_backend, &new_model)
-                .await?;
+        if let (Some(sess), Some((_gate, lease))) = (session, rebuild) {
+            if let Err(error) = sess
+                .update_agent_backend_and_model(&lead_slot_id, &new_backend, &new_model)
+                .await
+            {
+                warn!(team_id, slot_id = %lead_slot_id, %error, "lead switch could not update the live roster");
+            }
             sess.clear_wake_board_snapshot(&lead_slot_id);
             sess.clear_delivery_failure_notified(&lead_slot_id);
             sess.set_pending_handoff_state(&lead_slot_id, markdown);
             let _ = sess.scheduler().require_role_prompt(&lead_slot_id).await;
 
-            if let Some(service) = self.self_ref.upgrade()
-                && let ReserveAttach::Start(lease) = sess.member_runtimes().reserve_restart(&lead_slot_id)
-            {
+            if let Some(service) = self.self_ref.upgrade() {
                 self.broadcast_agent_runtime_status(
                     user_id,
                     team_id,
@@ -4053,6 +4322,8 @@ impl TeamSessionService {
                 if !matches!(outcome, AttachOutcome::Ready) {
                     runtime_status = TeamContextResetRuntimeStatus::Failed;
                 }
+            } else {
+                runtime_status = TeamContextResetRuntimeStatus::Failed;
             }
             let _ = sess
                 .project_team_system_divider(&lead_slot_id, divider_message.clone())
@@ -6054,7 +6325,12 @@ mod tests {
 
     #[tokio::test]
     async fn m4_switch_lead_provider_updates_backend_and_saves_handoff() {
-        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        use crate::service::spawn_support::tests::agent_metadata_row;
+        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
+            crate::test_utils::workspace_harness::setup_with_agent_metadata_rows(vec![agent_metadata_row(
+                "codex",
+                Some("codex-full-auto"),
+            )]);
         let created = svc
             .create_team("user-test", single_agent_team_request("Switch Lead Team"))
             .await
@@ -6081,5 +6357,59 @@ mod tests {
         let reloaded = svc.get_team("user-test", &created.id).await.unwrap();
         assert_eq!(reloaded.assistants[0].backend, "codex");
         assert_eq!(reloaded.assistants[0].model, "gpt-5.3-codex");
+
+        // The new CLI's own auto-approve mode is seeded, not the old backend's.
+        let extra = conv_repo.get_extra(&reloaded.assistants[0].conversation_id).unwrap();
+        assert_eq!(extra["backend"], "codex");
+        assert_eq!(extra["session_mode"], "codex-full-auto");
+    }
+
+    #[tokio::test]
+    async fn switch_lead_provider_rejects_unknown_or_cross_type_backend_without_changes() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Switch Reject Team"))
+            .await
+            .unwrap();
+        let before = svc.get_team("user-test", &created.id).await.unwrap();
+
+        for backend in ["not-a-backend", "aionrs"] {
+            let err = svc
+                .switch_lead_provider(
+                    "user-test",
+                    &created.id,
+                    aionui_api_types::SwitchLeadProviderRequest {
+                        backend: backend.into(),
+                        model: Some("some-model".into()),
+                        reason: None,
+                        force_now: false,
+                    },
+                )
+                .await
+                .expect_err("invalid target backend must be rejected");
+            assert!(matches!(err, TeamError::InvalidRequest(_)), "{backend}: {err:?}");
+        }
+
+        let after = svc.get_team("user-test", &created.id).await.unwrap();
+        assert_eq!(after.assistants[0].backend, before.assistants[0].backend);
+        assert_eq!(after.assistants[0].model, before.assistants[0].model);
+    }
+
+    #[tokio::test]
+    async fn auto_handoff_never_rotates_the_lead() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Auto Handoff Lead"))
+            .await
+            .unwrap();
+        let lead_slot = created.assistants[0].slot_id.clone();
+        let workspace = svc.load_owned_team("user-test", &created.id).await.unwrap().workspace;
+
+        svc.trigger_auto_handoff(&created.id, &lead_slot, "context_budget")
+            .await
+            .unwrap();
+
+        let state_path = crate::state_files::member_state_path(&workspace, &created.id, &lead_slot);
+        assert!(!state_path.exists(), "automatic rotation must not touch the Lead");
     }
 }

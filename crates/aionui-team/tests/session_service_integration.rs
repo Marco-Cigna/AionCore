@@ -2365,7 +2365,9 @@ async fn recovery_creates_system_run_intents_without_restoring_old_memory_run() 
 
     svc.ensure_session("user1", &created.id).await.expect("ensure");
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // Recovery drains are Background priority, so they wait out the default
+    // background batch window (3s) before the turn starts.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if !turn_port.requests.lock().unwrap().is_empty() {
                 break;

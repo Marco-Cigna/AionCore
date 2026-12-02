@@ -122,6 +122,9 @@ pub fn filter_mcp_servers_for_template<'a>(template: &TeamRoleTemplate, server_n
 ///   used by an `InProgress` task.
 /// - Refuses to start two parallel tasks whose `contract.owned_paths` overlap.
 /// - Routes `review` tasks away from the author slot when `metadata.author_slot_id` is set.
+/// - Only considers *unowned* tasks. A task with an explicit `owner` is already
+///   announced to that owner on create / reassign / unblock by the MCP task
+///   tools, so dispatching it here as well would deliver the same task twice.
 pub fn select_ready_dispatch_assignments(
     tasks: &[TeamTask],
     agents: &[TeamAgent],
@@ -166,15 +169,16 @@ pub fn select_ready_dispatch_assignments(
         .collect();
     free_workers.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
 
-    let agent_by_slot: HashMap<&str, &TeamAgent> = agents.iter().map(|a| (a.slot_id.as_str(), a)).collect();
-
     let mut assignments = Vec::new();
     let mut chosen_owned_paths: Vec<Vec<String>> = active_in_progress
         .iter()
         .filter_map(|t| t.contract.as_ref().map(|c| c.owned_paths.clone()))
         .collect();
 
-    for task in tasks.iter().filter(|t| t.status == TaskStatus::Pending) {
+    for task in tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Pending && t.owner.as_deref().is_none_or(str::is_empty))
+    {
         if active_in_progress.len() + assignments.len() >= max_workers {
             break;
         }
@@ -202,25 +206,14 @@ pub fn select_ready_dispatch_assignments(
             continue;
         }
 
-        // Choose target slot: explicit owner if set, else next free generalist worker.
+        // Choose the next free generalist worker (owned tasks were filtered out above).
         let author_slot = task
             .metadata
             .as_ref()
             .and_then(|m| m.get("author_slot_id"))
             .and_then(serde_json::Value::as_str);
 
-        let target_agent = if let Some(ref owner_id) = task.owner {
-            if busy_slots.contains(owner_id) {
-                continue;
-            }
-            let Some(agent) = agent_by_slot.get(owner_id.as_str()).copied() else {
-                continue;
-            };
-            if agent.role != TeammateRole::Teammate {
-                continue;
-            }
-            agent
-        } else {
+        let target_agent = {
             let picked_idx = if task.kind == Some(TeamTaskKind::Review) {
                 // Prefer an independent reviewer (never the author slot; prefer name containing "review").
                 free_workers
@@ -402,5 +395,24 @@ mod tests {
             &["aionui-team", "chrome-devtools", "github", "office"],
         );
         assert_eq!(kept, vec!["aionui-team", "github"]);
+    }
+
+    #[test]
+    fn dispatcher_skips_owned_tasks_already_announced_by_task_tools() {
+        let agents = vec![
+            worker("w1", "Worker 1", TeammateStatus::Idle),
+            worker("w2", "Worker 2", TeammateStatus::Idle),
+        ];
+        let mut owned = task("owned", TaskStatus::Pending);
+        owned.owner = Some("w1".into());
+        let unowned = task("free", TaskStatus::Pending);
+        let settings = TeamEfficiencySettings {
+            max_workers: 4,
+            ..Default::default()
+        };
+
+        let assignments = select_ready_dispatch_assignments(&[owned, unowned], &agents, &settings, &HashSet::new());
+        assert_eq!(assignments.len(), 1, "owned task must not be dispatched a second time");
+        assert_eq!(assignments[0].task_id, "free");
     }
 }

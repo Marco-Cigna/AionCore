@@ -792,6 +792,51 @@ impl ITeamRepository for SqliteTeamRepository {
         Ok(())
     }
 
+    async fn claim_pending_task(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE team_tasks SET status = 'in_progress', owner = ?, updated_at = ? \
+             WHERE team_id = ? AND id = ? AND status = 'pending' \
+               AND (owner IS NULL OR owner = '') \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+        )
+        .bind(owner)
+        .bind(now_ms())
+        .bind(team_id)
+        .bind(task_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn release_task_claim(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE team_tasks SET status = 'pending', owner = NULL, updated_at = ? \
+             WHERE team_id = ? AND id = ? AND status = 'in_progress' AND owner = ? \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+        )
+        .bind(now_ms())
+        .bind(team_id)
+        .bind(task_id)
+        .bind(owner)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     // ── Turn Usage Metrics ───────────────────────────────────────────
 
     async fn insert_turn_usage(&self, user_id: &str, row: &TeamTurnUsageRow) -> Result<(), DbError> {

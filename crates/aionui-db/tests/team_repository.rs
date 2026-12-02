@@ -1356,3 +1356,90 @@ async fn team_efficiency_settings_roundtrip_and_turn_usage_queries() {
             .is_empty()
     );
 }
+
+// ── Atomic task claim (auto-dispatch) ────────────────────────────────
+
+#[tokio::test]
+async fn claim_pending_task_succeeds_once_and_never_steals_owned_tasks() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t1", "Alpha")).await.unwrap();
+    repo.create_task(DEFAULT_USER_ID, &make_task("tk1", "t1", "Free task"))
+        .await
+        .unwrap();
+    let mut owned = make_task("tk2", "t1", "Owned task");
+    owned.owner = Some("w9".into());
+    repo.create_task(DEFAULT_USER_ID, &owned).await.unwrap();
+
+    // First claim wins; a second (concurrent) dispatcher pass loses.
+    assert!(
+        repo.claim_pending_task(DEFAULT_USER_ID, "t1", "tk1", "w1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .claim_pending_task(DEFAULT_USER_ID, "t1", "tk1", "w2")
+            .await
+            .unwrap()
+    );
+    let row = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "in_progress");
+    assert_eq!(row.owner.as_deref(), Some("w1"));
+
+    // A task that already has an owner is never claimed.
+    assert!(
+        !repo
+            .claim_pending_task(DEFAULT_USER_ID, "t1", "tk2", "w1")
+            .await
+            .unwrap()
+    );
+    // Wrong user cannot claim.
+    repo.create_task(DEFAULT_USER_ID, &make_task("tk3", "t1", "Other"))
+        .await
+        .unwrap();
+    assert!(!repo.claim_pending_task("user-b", "t1", "tk3", "w1").await.unwrap());
+}
+
+#[tokio::test]
+async fn release_task_claim_returns_task_to_unowned_pending_only_for_claimant() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t1", "Alpha")).await.unwrap();
+    repo.create_task(DEFAULT_USER_ID, &make_task("tk1", "t1", "Free task"))
+        .await
+        .unwrap();
+    assert!(
+        repo.claim_pending_task(DEFAULT_USER_ID, "t1", "tk1", "w1")
+            .await
+            .unwrap()
+    );
+
+    assert!(
+        !repo
+            .release_task_claim(DEFAULT_USER_ID, "t1", "tk1", "w2")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.release_task_claim(DEFAULT_USER_ID, "t1", "tk1", "w1")
+            .await
+            .unwrap()
+    );
+    let row = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t1", "tk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "pending");
+    assert_eq!(row.owner, None);
+
+    // Released task can be claimed again.
+    assert!(
+        repo.claim_pending_task(DEFAULT_USER_ID, "t1", "tk1", "w2")
+            .await
+            .unwrap()
+    );
+}

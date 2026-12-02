@@ -1363,7 +1363,11 @@ pub(crate) mod workspace_harness {
         }
     }
 
-    struct EmptyAgentMetadataRepo;
+    /// Agent metadata catalog for tests: empty by default, or seeded with rows.
+    #[derive(Default)]
+    struct EmptyAgentMetadataRepo {
+        rows: Vec<AgentMetadataRow>,
+    }
 
     struct EmptyTeamAssistantCatalog;
 
@@ -1380,7 +1384,7 @@ pub(crate) mod workspace_harness {
     #[async_trait]
     impl IAgentMetadataRepository for EmptyAgentMetadataRepo {
         async fn list_all(&self) -> Result<Vec<AgentMetadataRow>, DbError> {
-            Ok(vec![])
+            Ok(self.rows.clone())
         }
 
         async fn list_all_for_user(&self, _user_id: &str) -> Result<Vec<AgentMetadataRow>, DbError> {
@@ -1757,6 +1761,19 @@ pub(crate) mod workspace_harness {
     pub(crate) fn setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(
         task_manager: Arc<dyn IWorkerTaskManager>,
     ) -> ServiceHarness {
+        setup_with_agent_metadata_rows_and_task_manager(Vec::new(), task_manager)
+    }
+
+    /// Like [`setup_with_factory_metadata_team_repo_and_conversation_repo`], but
+    /// with agent metadata rows (e.g. builtin ACP backends such as `codex`).
+    pub(crate) fn setup_with_agent_metadata_rows(rows: Vec<AgentMetadataRow>) -> ServiceHarness {
+        setup_with_agent_metadata_rows_and_task_manager(rows, Arc::new(NoopTaskManager))
+    }
+
+    fn setup_with_agent_metadata_rows_and_task_manager(
+        rows: Vec<AgentMetadataRow>,
+        task_manager: Arc<dyn IWorkerTaskManager>,
+    ) -> ServiceHarness {
         let team_repo = Arc::new(FullMockTeamRepo::new());
         let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
         let conv_repo = Arc::new(MockConversationRepo::new());
@@ -1767,7 +1784,7 @@ pub(crate) mod workspace_harness {
         let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
         let svc = TeamSessionService::new(
             team_repo_dyn,
-            Arc::new(EmptyAgentMetadataRepo),
+            Arc::new(EmptyAgentMetadataRepo { rows }),
             Arc::new(EmptyTeamAssistantCatalog),
             Arc::new(EmptyAssistantDefinitionRepo),
             Arc::new(EmptyAssistantOverlayRepo),

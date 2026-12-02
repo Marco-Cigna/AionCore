@@ -490,9 +490,11 @@ async fn execute_and_finalize(
         if let Some(service) = ctx.session.service_upgrade() {
             // Phase 2.2: automatic context-budget handoff rotation when context_size
             // crosses the configured threshold (`min(percent * window, max_tokens)`).
+            // Workers only: the Lead's context is the user's conversation.
             let eff = ctx.session.efficiency_settings();
             if outcome.status.is_success()
                 && !is_cancelled
+                && agent_role != crate::types::TeammateRole::Lead
                 && eff.auto_rotate_on_budget
                 && let Some(context_size) = outcome.usage.as_ref().and_then(|u| u.context_size)
             {

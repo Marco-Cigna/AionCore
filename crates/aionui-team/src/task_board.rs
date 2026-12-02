@@ -193,6 +193,52 @@ impl TaskBoard {
         Ok(task)
     }
 
+    /// Atomically claims a pending, unowned task for `owner` (`pending -> in_progress`).
+    ///
+    /// Returns `Ok(None)` when the task was already claimed, owned, or no longer
+    /// pending, so callers never hand the same task to two workers.
+    pub async fn claim_pending_task(
+        &self,
+        team_id: &str,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<Option<TeamTask>, TeamError> {
+        if !self
+            .repo
+            .claim_pending_task(&self.user_id, team_id, task_id, owner)
+            .await?
+        {
+            return Ok(None);
+        }
+        self.reload_and_broadcast(team_id, task_id).await.map(Some)
+    }
+
+    /// Reverts a claim made by [`Self::claim_pending_task`] (back to pending, unowned).
+    pub async fn release_task_claim(&self, team_id: &str, task_id: &str, owner: &str) -> Result<bool, TeamError> {
+        if !self
+            .repo
+            .release_task_claim(&self.user_id, team_id, task_id, owner)
+            .await?
+        {
+            return Ok(false);
+        }
+        self.reload_and_broadcast(team_id, task_id).await?;
+        Ok(true)
+    }
+
+    async fn reload_and_broadcast(&self, team_id: &str, task_id: &str) -> Result<TeamTask, TeamError> {
+        let row = self
+            .repo
+            .find_task_by_id(&self.user_id, team_id, task_id)
+            .await?
+            .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
+        let task = TeamTask::from_row(&row).map_err(TeamError::Json)?;
+        if let Some(events) = &self.events {
+            events.broadcast_task_changed(task_to_response(&task), TeamTaskChange::Updated);
+        }
+        Ok(task)
+    }
+
     pub async fn list_tasks(&self, team_id: &str) -> Result<Vec<TeamTask>, TeamError> {
         let rows = self.repo.list_tasks(&self.user_id, team_id).await?;
         let tasks = rows.iter().filter_map(|r| TeamTask::from_row(r).ok()).collect();

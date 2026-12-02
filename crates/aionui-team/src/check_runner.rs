@@ -1,13 +1,16 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use aionui_common::generate_id;
-use aionui_runtime::Builder;
-use tokio::io::AsyncReadExt;
+use aionui_runtime::{Builder, kill_process_tree};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::resource_lock::TeamResourceLocks;
@@ -53,11 +56,24 @@ pub struct StartedCheck {
     pub exclusive_resource: Option<String>,
 }
 
+/// How long output readers may keep running after the command has exited (or
+/// been killed). A process the command left running in the background can hold
+/// the stdout/stderr pipes open indefinitely; after this grace period capture is
+/// abandoned so the completion is always delivered and any resource lock is
+/// always released.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(10);
+/// A single output line longer than this is split, so one runaway line without
+/// a newline cannot grow memory without bound.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
 /// Launches a background command through `aionui_runtime::Builder` (Phase 3.3).
 ///
 /// The tool call returns immediately so the agent can end its turn instead of
 /// polling in shell loops. Once the command exits (or times out), the runtime
 /// invokes `on_complete` with the exit code, full log path, and bounded tail.
+///
+/// Output is streamed straight to the log file; only the last `tail_lines`
+/// lines are kept in memory. On timeout the whole process tree is killed.
 pub fn spawn_background_check(
     request: RunCheckRequest,
     resource_locks: Arc<TeamResourceLocks>,
@@ -99,25 +115,23 @@ pub fn spawn_background_check(
                 (!ws.is_empty()).then(|| PathBuf::from(ws))
             });
 
-        let (exit_code, timed_out, combined_output) =
-            execute_shell_command(&request.command, cwd.as_deref(), request.timeout_secs).await;
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        if let Some(parent) = log_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(error) = fs::write(&log_path, &combined_output) {
+        let tail_limit = request.tail_lines.clamp(10, 500);
+        let sink = Arc::new(Mutex::new(LogSink::open(&log_path, tail_limit)));
+        let open_error = lock_sink(&sink).open_error.take();
+        if let Some(error) = open_error {
             warn!(
                 team_id = %request.team_id,
                 slot_id = %request.slot_id,
                 check_id = %check_id,
                 %error,
-                "failed to persist team_run_check log"
+                "failed to open team_run_check log; only the output tail will be kept"
             );
         }
 
-        let tail_limit = request.tail_lines.clamp(10, 500);
-        let (output_tail, total_lines) = bounded_tail(&combined_output, tail_limit);
+        let (exit_code, timed_out) =
+            execute_shell_command(&request.command, cwd.as_deref(), request.timeout_secs, &sink).await;
+        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (output_tail, total_lines) = lock_sink(&sink).finish();
 
         info!(
             team_id = %request.team_id,
@@ -173,11 +187,111 @@ pub fn format_check_completion_message(completion: &RunCheckCompletion) -> Strin
     )
 }
 
+/// Streams command output to the log file while keeping only a bounded tail
+/// of lines in memory.
+struct LogSink {
+    file: Option<BufWriter<fs::File>>,
+    open_error: Option<std::io::Error>,
+    tail: VecDeque<String>,
+    tail_limit: usize,
+    total_lines: usize,
+}
+
+impl LogSink {
+    fn open(log_path: &Path, tail_limit: usize) -> Self {
+        let opened = log_path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::File::create(log_path));
+        let (file, open_error) = match opened {
+            Ok(file) => (Some(BufWriter::new(file)), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            file,
+            open_error,
+            tail: VecDeque::with_capacity(tail_limit + 1),
+            tail_limit,
+            total_lines: 0,
+        }
+    }
+
+    fn push_line(&mut self, line: &[u8]) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(file) = self.file.as_mut()
+            && (file.write_all(line).is_err() || file.write_all(b"\n").is_err())
+        {
+            // Stop writing after the first failure; the tail is still kept.
+            self.file = None;
+        }
+        self.total_lines += 1;
+        self.tail.push_back(String::from_utf8_lossy(line).into_owned());
+        if self.tail.len() > self.tail_limit {
+            self.tail.pop_front();
+        }
+    }
+
+    fn push_note(&mut self, note: &str) {
+        self.push_line(note.as_bytes());
+    }
+
+    /// Flushes the log and returns `(bounded tail, total line count)`.
+    fn finish(&mut self) -> (String, usize) {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
+        }
+        let shown = self.tail.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+        let skipped = self.total_lines.saturating_sub(self.tail.len());
+        let tail = if skipped == 0 {
+            shown.trim_end().to_owned()
+        } else {
+            format!("... ({skipped} earlier line(s) omitted) ...\n{shown}")
+        };
+        (tail, self.total_lines)
+    }
+}
+
+fn lock_sink(sink: &Mutex<LogSink>) -> MutexGuard<'_, LogSink> {
+    sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn spawn_output_reader<R>(mut reader: R, sink: Arc<Mutex<LogSink>>) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        let mut partial: Vec<u8> = Vec::new();
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    partial.extend_from_slice(&buf[..n]);
+                    while let Some(pos) = partial.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = partial.drain(..=pos).collect();
+                        lock_sink(&sink).push_line(&line[..line.len() - 1]);
+                    }
+                    if partial.len() > MAX_LINE_BYTES {
+                        let line = std::mem::take(&mut partial);
+                        lock_sink(&sink).push_line(&line);
+                    }
+                }
+            }
+        }
+        if !partial.is_empty() {
+            lock_sink(&sink).push_line(&partial);
+        }
+    })
+}
+
+/// Runs `command` through the platform shell, streaming output into `sink`.
+/// Returns `(exit_code, timed_out)`.
 async fn execute_shell_command(
     command: &str,
-    cwd: Option<&std::path::Path>,
+    cwd: Option<&Path>,
     timeout_secs: u64,
-) -> (Option<i32>, bool, String) {
+    sink: &Arc<Mutex<LogSink>>,
+) -> (Option<i32>, bool) {
     let mut builder = if cfg!(windows) {
         let mut b = Builder::clean_cli("powershell.exe");
         b.args(["-NoLogo", "-NoProfile", "-Command", command]);
@@ -193,72 +307,63 @@ async fn execute_shell_command(
 
     let mut child = match builder.spawn() {
         Ok(child) => child,
-        Err(error) => return (None, false, format!("Failed to spawn check command: {error}\n")),
+        Err(error) => {
+            lock_sink(sink).push_note(&format!("Failed to spawn check command: {error}"));
+            return (None, false);
+        }
     };
 
-    let stdout_handle = child.stdout.take().map(|mut out| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf).await;
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf).await;
-            buf
-        })
-    });
+    let mut readers: Vec<JoinHandle<()>> = Vec::with_capacity(2);
+    if let Some(out) = child.stdout.take() {
+        readers.push(spawn_output_reader(out, Arc::clone(sink)));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(spawn_output_reader(err, Arc::clone(sink)));
+    }
 
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 3600));
     let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => (status.code(), false),
         Ok(Err(error)) => {
-            return (None, false, format!("Failed waiting for check process: {error}\n"));
+            lock_sink(sink).push_note(&format!("Failed waiting for check process: {error}"));
+            kill_tree(&mut child).await;
+            (None, false)
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            // Kill the whole tree: killing only the shell would leave its
+            // children running and holding the output pipes open.
+            kill_tree(&mut child).await;
             (None, true)
         }
     };
 
-    let stdout_bytes = match stdout_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let stderr_bytes = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    if !stderr_bytes.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
+    let drain_deadline = tokio::time::Instant::now() + PIPE_DRAIN_GRACE;
+    let mut capture_abandoned = false;
+    for mut reader in readers {
+        if tokio::time::timeout_at(drain_deadline, &mut reader).await.is_err() {
+            reader.abort();
+            capture_abandoned = true;
         }
-        combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
+    }
+    if capture_abandoned {
+        lock_sink(sink).push_note(
+            "[output capture stopped: a process started by the check kept its output open after the check ended]",
+        );
     }
     if timed_out {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&format!("[timed out after {timeout_secs}s]"));
+        lock_sink(sink).push_note(&format!(
+            "[timed out after {}s; process tree killed]",
+            timeout.as_secs()
+        ));
     }
 
-    (exit_code, timed_out, combined)
+    (exit_code, timed_out)
 }
 
-pub fn bounded_tail(text: &str, max_lines: usize) -> (String, usize) {
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    if total <= max_lines {
-        (text.trim_end().to_owned(), total)
-    } else {
-        let skipped = total - max_lines;
-        let tail = lines[skipped..].join("\n");
-        (format!("... ({skipped} earlier line(s) omitted) ...\n{tail}"), total)
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Err(error) = kill_process_tree(child).await {
+        warn!(%error, "failed to kill team_run_check process tree; killing the shell only");
+        let _ = child.kill().await;
     }
 }
 
@@ -267,14 +372,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_tail_keeps_last_n_lines() {
-        let text = (1..=120).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n");
-        let (tail, total) = bounded_tail(&text, 20);
+    fn log_sink_keeps_last_n_lines_and_writes_full_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("checks").join("c1.log");
+        let mut sink = LogSink::open(&log_path, 20);
+        for i in 1..=120 {
+            sink.push_line(format!("line-{i}\r").as_bytes());
+        }
+        let (tail, total) = sink.finish();
         assert_eq!(total, 120);
         assert!(tail.contains("100 earlier line(s) omitted"));
         assert!(tail.contains("line-101"));
         assert!(tail.contains("line-120"));
         assert!(!tail.contains("line-100\n"));
+        assert!(!tail.contains('\r'));
+
+        let full = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(full.lines().count(), 120);
+        assert!(full.starts_with("line-1\n"));
+    }
+
+    /// A timed-out check must kill the whole process tree. Previously only the
+    /// shell was killed; its child kept the output pipes open, so the check
+    /// never completed and its exclusive resource lock was never released.
+    #[tokio::test]
+    async fn timed_out_check_kills_process_tree_and_releases_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = Arc::new(TeamResourceLocks::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+
+        // A child process of the shell that outlives the timeout and inherits stdout.
+        let cmd = if cfg!(windows) {
+            "Write-Output started; ping -n 120 127.0.0.1"
+        } else {
+            "echo started; sleep 120; echo never"
+        };
+        spawn_background_check(
+            RunCheckRequest {
+                team_id: "t1".into(),
+                workspace: dir.path().to_string_lossy().into_owned(),
+                slot_id: "w1".into(),
+                command: cmd.into(),
+                cwd: None,
+                label: Some("hang".into()),
+                tail_lines: 20,
+                timeout_secs: 5,
+                exclusive_resource: Some("gradle".into()),
+            },
+            Arc::clone(&locks),
+            Arc::new(move |completion| {
+                let tx = Arc::clone(&tx);
+                Box::pin(async move {
+                    if let Some(sender) = tx.lock().unwrap().take() {
+                        let _ = sender.send(completion);
+                    }
+                })
+            }),
+        );
+
+        let completion = tokio::time::timeout(Duration::from_secs(60), rx)
+            .await
+            .expect("timed-out check must still complete")
+            .expect("completion channel closed");
+        assert!(completion.timed_out);
+        assert!(completion.output_tail.contains("started"));
+        assert!(completion.output_tail.contains("timed out after 5s"));
+        assert!(
+            !completion.output_tail.contains("output capture stopped"),
+            "the child must be killed with the shell, not left holding the pipes: {}",
+            completion.output_tail
+        );
+        // The completion callback runs before the guard drops; give it a moment.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while locks.is_locked("gradle") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("exclusive resource lock must be released after a timed-out check");
     }
 
     #[tokio::test]

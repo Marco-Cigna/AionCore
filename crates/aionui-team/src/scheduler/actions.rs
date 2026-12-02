@@ -24,6 +24,20 @@ impl TeammateManager {
         self.task_board.update_task(&self.team_id, task_id, update).await
     }
 
+    /// See [`crate::task_board::TaskBoard::claim_pending_task`].
+    pub async fn claim_pending_task(
+        &self,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<Option<crate::types::TeamTask>, TeamError> {
+        self.task_board.claim_pending_task(&self.team_id, task_id, owner).await
+    }
+
+    /// See [`crate::task_board::TaskBoard::release_task_claim`].
+    pub async fn release_task_claim(&self, task_id: &str, owner: &str) -> Result<bool, TeamError> {
+        self.task_board.release_task_claim(&self.team_id, task_id, owner).await
+    }
+
     pub async fn create_task(
         &self,
         subject: &str,

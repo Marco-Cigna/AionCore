@@ -248,7 +248,7 @@ impl TeamSessionService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_utils::workspace_harness::{
         force_team_workspace, setup_with_factory_metadata_team_repo_and_conversation_repo, single_agent_team_request,
@@ -261,7 +261,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    fn agent_metadata_row(backend: &str, yolo_id: Option<&str>) -> AgentMetadataRow {
+    pub(crate) fn agent_metadata_row(backend: &str, yolo_id: Option<&str>) -> AgentMetadataRow {
         AgentMetadataRow {
             id: format!("agent-{backend}"),
             user_id: None,

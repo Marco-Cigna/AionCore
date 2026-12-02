@@ -233,6 +233,69 @@ pub trait ITeamRepository: Send + Sync {
     /// Deletes all tasks belonging to a team.
     async fn delete_tasks_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError>;
 
+    /// Atomically claims a task for `owner`: moves it `pending -> in_progress`
+    /// and sets the owner, but only while it is still pending and unowned.
+    ///
+    /// Returns `true` when this call won the claim. Runtime auto-dispatch relies
+    /// on this so a task can never be handed to two workers. The default
+    /// implementation is a non-atomic read-then-write for in-memory test repos;
+    /// SQLite overrides it with a single conditional `UPDATE`.
+    async fn claim_pending_task(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<bool, DbError> {
+        let Some(row) = self.find_task_by_id(user_id, team_id, task_id).await? else {
+            return Ok(false);
+        };
+        if row.status != "pending" || row.owner.as_deref().is_some_and(|o| !o.is_empty()) {
+            return Ok(false);
+        }
+        self.update_task(
+            user_id,
+            team_id,
+            task_id,
+            &UpdateTaskParams {
+                status: Some("in_progress".to_owned()),
+                owner: Some(owner.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Undoes [`Self::claim_pending_task`] when the claimed worker could not be
+    /// notified: returns the task to `pending` and clears the owner, but only
+    /// while it is still `in_progress` and owned by `owner`.
+    async fn release_task_claim(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<bool, DbError> {
+        let Some(row) = self.find_task_by_id(user_id, team_id, task_id).await? else {
+            return Ok(false);
+        };
+        if row.status != "in_progress" || row.owner.as_deref() != Some(owner) {
+            return Ok(false);
+        }
+        self.update_task(
+            user_id,
+            team_id,
+            task_id,
+            &UpdateTaskParams {
+                status: Some("pending".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(true)
+    }
+
     // ── Turn Usage Metrics ───────────────────────────────────────────
 
     /// Records a single turn usage row for a team member.
