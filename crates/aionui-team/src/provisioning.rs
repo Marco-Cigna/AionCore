@@ -111,6 +111,11 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
             .await
     }
 
+    async fn persist_confirmed_effort(&self, conversation_id: &str, effort: &str) -> Result<(), TeamError> {
+        self.patch_runtime_config(conversation_id, serde_json::json!({ "thought_level": effort }))
+            .await
+    }
+
     async fn conversation_model_facts(&self, _conversation_id: &str) -> Result<TeamConversationModelFacts, TeamError> {
         Ok(TeamConversationModelFacts::default())
     }

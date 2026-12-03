@@ -147,6 +147,66 @@ impl ConversationService {
         Ok(())
     }
 
+    /// Persist a reasoning effort as the conversation's own preference, in every
+    /// source a rebuilt Team member session reads it from (the conversation
+    /// `thought_level`, the runtime `effort` selection and the assistant
+    /// snapshot). A live `set_config_option` only reaches the current session, so
+    /// a task-scoped rotation would otherwise reopen at the old effort.
+    pub async fn persist_confirmed_effort(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        effort: &str,
+    ) -> Result<(), ConversationError> {
+        let effort = effort.trim();
+        if effort.is_empty() {
+            return Err(ConversationError::BadRequest {
+                reason: "effort must not be empty".into(),
+            });
+        }
+        self.update_extra(
+            user_id,
+            conversation_id,
+            serde_json::json!({ "thought_level": effort }),
+        )
+        .await?;
+
+        let runtime_state = self
+            .acp_session_repo()
+            .load_runtime_state_for_user(user_id, conversation_id)
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to load runtime effort state: {e}")))?;
+        let mut selections = runtime_state
+            .and_then(|state| state.config_selections_json)
+            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+            .unwrap_or_default();
+        selections.insert("effort".to_owned(), effort.to_owned());
+        let selections_json = serde_json::to_string(&selections)
+            .map_err(|e| ConversationError::internal(format!("Failed to serialize runtime effort selection: {e}")))?;
+        self.acp_session_repo()
+            .save_runtime_state_for_user(
+                user_id,
+                conversation_id,
+                &SaveRuntimeStateParams {
+                    config_selections_json: Some(Some(&selections_json)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to persist runtime effort: {e}")))?;
+        self.persist_runtime_assistant_snapshot(
+            user_id,
+            conversation_id,
+            AssistantRuntimePreferenceUpdate {
+                model: None,
+                permission: None,
+                thought_level: Some(effort),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_config_option(
         &self,
         user_id: &str,

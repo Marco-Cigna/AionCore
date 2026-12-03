@@ -632,6 +632,14 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             .map_err(map_conversation_update_error)
     }
 
+    async fn persist_confirmed_effort(&self, conversation_id: &str, effort: &str) -> Result<(), TeamError> {
+        let user_id = self.require_owner_user_id(conversation_id).await?;
+        self.conversation_service
+            .persist_confirmed_effort(&user_id, conversation_id, effort)
+            .await
+            .map_err(map_conversation_update_error)
+    }
+
     async fn conversation_model_facts(&self, conversation_id: &str) -> Result<TeamConversationModelFacts, TeamError> {
         let user_id = self.require_owner_user_id(conversation_id).await?;
         let row = self

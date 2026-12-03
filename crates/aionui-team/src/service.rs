@@ -70,6 +70,9 @@ pub const MAX_ACTIVITY_LIMIT: i64 = 1000;
 /// Upper bound on how many task ids one dependency-resolution request may
 /// look up, to bound query size regardless of client input.
 pub const MAX_TASK_ID_LOOKUP: usize = 200;
+/// How long auto-dispatch waits for a starting worker before routing its
+/// template model and effort.
+const ROUTED_SETTINGS_START_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Which item kinds the unified activity feed returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3850,6 +3853,15 @@ impl TeamSessionService {
         if assignment.routed_models.is_empty() && assignment.routed_effort.is_none() {
             return;
         }
+        // A worker that is still starting refuses config reads and preference
+        // writes, so routing it now would be dropped and the runtime would come
+        // up on its old model. Give the start a bounded moment to finish.
+        let start_wait = std::time::Instant::now();
+        while self.member_runtime_is_starting(team_id, &agent.slot_id)
+            && start_wait.elapsed() < ROUTED_SETTINGS_START_WAIT
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         let conversation_id = agent.conversation_id.as_str();
         let mut options = match self
             .get_conversation_config_options(user_id, team_id, conversation_id)
@@ -3926,19 +3938,40 @@ impl TeamSessionService {
             option.category.as_deref() == Some("thought_level")
                 || matches!(option.id.as_str(), "effort" | "reasoning_effort" | "thought_level")
         });
-        if let Some(option) = effort_option {
-            let offered: Vec<String> = option.options.iter().map(|choice| choice.value.clone()).collect();
-            if let Some(value) = choose_routed_effort(assignment.routed_effort.as_deref(), &offered)
-                && option.current_value.as_deref() != Some(value)
-            {
-                let request = SetConfigOptionRequest {
-                    value: value.to_owned(),
-                };
-                if let Err(error) = self
-                    .set_conversation_config_option(user_id, team_id, conversation_id, &option.id, request)
-                    .await
+        let routed_effort = match effort_option {
+            Some(option) => {
+                let offered: Vec<String> = option.options.iter().map(|choice| choice.value.clone()).collect();
+                let value = choose_routed_effort(assignment.routed_effort.as_deref(), &offered).map(str::to_owned);
+                if let Some(ref value) = value
+                    && option.current_value.as_deref() != Some(value.as_str())
                 {
-                    warn!(team_id, slot_id = %agent.slot_id, effort = value, %error, "routed effort switch failed");
+                    let request = SetConfigOptionRequest { value: value.clone() };
+                    if let Err(error) = self
+                        .set_conversation_config_option(user_id, team_id, conversation_id, &option.id, request)
+                        .await
+                    {
+                        warn!(team_id, slot_id = %agent.slot_id, effort = %value, %error, "routed effort switch failed");
+                    }
+                }
+                value
+            }
+            // Runtime not up: the template effort is already clamped to
+            // low/medium/high, and the session drops an unsupported value when
+            // it re-applies it on open.
+            None if options.is_empty() => assignment.routed_effort.clone(),
+            None => None,
+        };
+        // The live switch only reaches the current session; a task-scoped
+        // rotation reopens from the persisted preference, so persist it too.
+        if let Some(value) = routed_effort {
+            match self
+                .conversation_port
+                .persist_confirmed_effort(conversation_id, &value)
+                .await
+            {
+                Ok(()) => info!(team_id, slot_id = %agent.slot_id, effort = %value, "routed effort persisted"),
+                Err(error) => {
+                    warn!(team_id, slot_id = %agent.slot_id, effort = %value, %error, "routed effort persist failed");
                 }
             }
         }
