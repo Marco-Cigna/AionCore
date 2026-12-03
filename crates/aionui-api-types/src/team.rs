@@ -820,7 +820,8 @@ pub struct TeamEfficiencySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_lead_model: Option<String>,
     /// Role templates keyed by task `kind` (Phases 3.0, 3.2, 4.1, 6.5).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always serialized (even when empty) because clients treat it as a required array.
+    #[serde(default)]
     pub role_templates: Vec<TeamRoleTemplate>,
 }
 
@@ -896,10 +897,40 @@ pub struct UpdateTeamEfficiencySettingsRequest {
     pub worker_idle_timeout_secs: Option<u64>,
     pub lead_only_chat: Option<bool>,
     pub paused: Option<bool>,
+    /// Absent → keep, `null` → clear (turn auto-pause off), number → set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub auto_pause_at_limit_percent: Option<Option<u8>>,
+    /// Absent → keep, `null` → clear, string → set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fallback_lead_backend: Option<Option<String>>,
+    /// Absent → keep, `null` → clear, string → set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fallback_lead_model: Option<Option<String>>,
     pub role_templates: Option<Vec<TeamRoleTemplate>>,
+}
+
+/// Distinguishes an absent PATCH field from an explicit JSON `null`:
+/// - JSON field absent → `None` (keep current value)
+/// - JSON `null` → `Some(None)` (clear the value)
+/// - JSON value → `Some(Some(value))` (set new value)
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
 }
 
 /// Request for `POST /api/teams/{id}/agents/{slot_id}/handoff` (Phase 2.2).
@@ -1341,6 +1372,35 @@ pub struct TeamMailboxChangedPayload {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // -- Efficiency settings ---------------------------------------------------
+
+    #[test]
+    fn efficiency_settings_patch_distinguishes_null_from_absent() {
+        let cleared: UpdateTeamEfficiencySettingsRequest = serde_json::from_value(json!({
+            "auto_pause_at_limit_percent": null,
+            "fallback_lead_backend": null,
+            "fallback_lead_model": null,
+        }))
+        .unwrap();
+        assert_eq!(cleared.auto_pause_at_limit_percent, Some(None));
+        assert_eq!(cleared.fallback_lead_backend, Some(None));
+        assert_eq!(cleared.fallback_lead_model, Some(None));
+
+        let set: UpdateTeamEfficiencySettingsRequest =
+            serde_json::from_value(json!({ "auto_pause_at_limit_percent": 80 })).unwrap();
+        assert_eq!(set.auto_pause_at_limit_percent, Some(Some(80)));
+        assert_eq!(set.fallback_lead_backend, None);
+
+        let absent: UpdateTeamEfficiencySettingsRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(absent, UpdateTeamEfficiencySettingsRequest::default());
+    }
+
+    #[test]
+    fn efficiency_settings_always_serialize_role_templates() {
+        let value = serde_json::to_value(TeamEfficiencySettings::default()).unwrap();
+        assert_eq!(value["role_templates"], json!([]));
+    }
 
     // -- Unified team activity feed -------------------------------------------
 
