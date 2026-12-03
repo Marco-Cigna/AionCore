@@ -452,6 +452,13 @@ pub(crate) mod workspace_harness {
         }
 
         fn set_extra_flag(&self, id: &str, key: &str) {
+            self.set_extra_value(id, key, serde_json::Value::Bool(true));
+        }
+
+        /// Sets one key in a conversation's `extra`. Tests use
+        /// `mock_offered_models` (array) and `mock_effort_options` (array) to
+        /// shape what the mock port reports as config options.
+        pub(crate) fn set_extra_value(&self, id: &str, key: &str, value: serde_json::Value) {
             let mut conversations = self.conversations.lock().unwrap();
             let conversation = conversations
                 .iter_mut()
@@ -459,7 +466,7 @@ pub(crate) mod workspace_harness {
                 .expect("conversation exists");
             let mut extra: serde_json::Value =
                 serde_json::from_str(&conversation.extra).unwrap_or_else(|_| serde_json::json!({}));
-            extra[key] = serde_json::Value::Bool(true);
+            extra[key] = value;
             conversation.extra = serde_json::to_string(&extra).unwrap();
         }
     }
@@ -1155,40 +1162,65 @@ pub(crate) mod workspace_harness {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("mock-model")
                 .to_owned();
-            Ok(GetConfigOptionsResponse {
-                config_options: vec![
-                    AcpConfigOptionDto {
-                        id: "model".to_owned(),
+            let string_list = |key: &str| -> Option<Vec<String>> {
+                extra.get(key).and_then(serde_json::Value::as_array).map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+            };
+            let select = |value: &str| AcpConfigSelectOptionDto {
+                value: value.to_owned(),
+                name: None,
+                label: Some(value.to_owned()),
+                description: None,
+            };
+            let offered_models = string_list("mock_offered_models").unwrap_or_else(|| vec![model.clone()]);
+            let mut config_options = vec![
+                AcpConfigOptionDto {
+                    id: "model".to_owned(),
+                    name: None,
+                    label: Some("Model".to_owned()),
+                    description: None,
+                    category: Some("model".to_owned()),
+                    option_type: "select".to_owned(),
+                    current_value: Some(model.clone()),
+                    options: offered_models.iter().map(|m| select(m)).collect(),
+                },
+                AcpConfigOptionDto {
+                    id: "mode".to_owned(),
+                    name: None,
+                    label: Some("Mode".to_owned()),
+                    description: None,
+                    category: Some("mode".to_owned()),
+                    option_type: "select".to_owned(),
+                    current_value: Some("default".to_owned()),
+                    options: vec![AcpConfigSelectOptionDto {
+                        value: "default".to_owned(),
                         name: None,
-                        label: Some("Model".to_owned()),
+                        label: Some("Default".to_owned()),
                         description: None,
-                        category: Some("model".to_owned()),
-                        option_type: "select".to_owned(),
-                        current_value: Some(model.clone()),
-                        options: vec![AcpConfigSelectOptionDto {
-                            value: model.clone(),
-                            name: None,
-                            label: Some(model),
-                            description: None,
-                        }],
-                    },
-                    AcpConfigOptionDto {
-                        id: "mode".to_owned(),
-                        name: None,
-                        label: Some("Mode".to_owned()),
-                        description: None,
-                        category: Some("mode".to_owned()),
-                        option_type: "select".to_owned(),
-                        current_value: Some("default".to_owned()),
-                        options: vec![AcpConfigSelectOptionDto {
-                            value: "default".to_owned(),
-                            name: None,
-                            label: Some("Default".to_owned()),
-                            description: None,
-                        }],
-                    },
-                ],
-            })
+                    }],
+                },
+            ];
+            if let Some(efforts) = string_list("mock_effort_options") {
+                config_options.push(AcpConfigOptionDto {
+                    id: "effort".to_owned(),
+                    name: None,
+                    label: Some("Effort".to_owned()),
+                    description: None,
+                    category: Some("thought_level".to_owned()),
+                    option_type: "select".to_owned(),
+                    current_value: extra
+                        .get("effort")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    options: efforts.iter().map(|e| select(e)).collect(),
+                });
+            }
+            Ok(GetConfigOptionsResponse { config_options })
         }
 
         async fn set_config_option(

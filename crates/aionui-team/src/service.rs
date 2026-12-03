@@ -3829,6 +3829,121 @@ impl TeamSessionService {
         }))
     }
 
+    /// Applies a role template's routed model and reasoning effort to the
+    /// worker an auto-dispatched task is about to wake.
+    ///
+    /// Best-effort: the task is still delivered when this fails. The model is
+    /// only switched to one the worker's backend actually offers (see
+    /// [`crate::dispatcher::choose_routed_model`]), and effort only to an exact
+    /// thought-level choice, so a Claude template entry never lands on a Codex
+    /// worker. Both go through the same path as the member's model menu, so
+    /// the live runtime switches and the roster is persisted.
+    async fn apply_routed_worker_settings(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        agent: &TeamAgent,
+        assignment: &crate::dispatcher::DispatchAssignment,
+    ) {
+        use crate::dispatcher::{choose_routed_effort, choose_routed_model};
+
+        if assignment.routed_models.is_empty() && assignment.routed_effort.is_none() {
+            return;
+        }
+        let conversation_id = agent.conversation_id.as_str();
+        let mut options = match self
+            .get_conversation_config_options(user_id, team_id, conversation_id)
+            .await
+        {
+            Ok(response) => response.config_options,
+            Err(error) => {
+                debug!(team_id, slot_id = %agent.slot_id, %error, "routed settings: worker config options unavailable");
+                Vec::new()
+            }
+        };
+
+        let model_option = options
+            .iter()
+            .find(|option| option.category.as_deref() == Some("model") || option.id == "model")
+            .cloned();
+        let offered_models: Option<Vec<String>> = model_option
+            .as_ref()
+            .map(|option| {
+                option
+                    .options
+                    .iter()
+                    .map(|choice| choice.value.clone())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|models| !models.is_empty());
+        if let Some(model) = choose_routed_model(&assignment.routed_models, offered_models.as_deref()) {
+            let current = model_option
+                .as_ref()
+                .and_then(|option| option.current_value.as_deref())
+                .unwrap_or(agent.model.as_str());
+            if current != model {
+                match model_option.as_ref() {
+                    Some(option) => {
+                        let request = SetConfigOptionRequest {
+                            value: model.to_owned(),
+                        };
+                        match self
+                            .set_conversation_config_option(user_id, team_id, conversation_id, &option.id, request)
+                            .await
+                        {
+                            // A model switch can change the thought-level choices.
+                            Ok(response) => {
+                                if let Some(updated) = response.config_options {
+                                    options = updated;
+                                }
+                            }
+                            Err(error) => {
+                                warn!(team_id, slot_id = %agent.slot_id, model, %error, "routed model switch failed");
+                            }
+                        }
+                    }
+                    // No live model option (runtime not up yet): persist so the
+                    // next start uses it. Only provider-scoped entries reach here.
+                    None => {
+                        if let Err(error) = self
+                            .persist_member_model_selection(
+                                user_id,
+                                team_id,
+                                &agent.slot_id,
+                                model,
+                                ModelPersistTrigger::ExplicitRequest,
+                            )
+                            .await
+                        {
+                            warn!(team_id, slot_id = %agent.slot_id, model, %error, "routed model persist failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        let effort_option = options.iter().find(|option| {
+            option.category.as_deref() == Some("thought_level")
+                || matches!(option.id.as_str(), "effort" | "reasoning_effort" | "thought_level")
+        });
+        if let Some(option) = effort_option {
+            let offered: Vec<String> = option.options.iter().map(|choice| choice.value.clone()).collect();
+            if let Some(value) = choose_routed_effort(assignment.routed_effort.as_deref(), &offered)
+                && option.current_value.as_deref() != Some(value)
+            {
+                let request = SetConfigOptionRequest {
+                    value: value.to_owned(),
+                };
+                if let Err(error) = self
+                    .set_conversation_config_option(user_id, team_id, conversation_id, &option.id, request)
+                    .await
+                {
+                    warn!(team_id, slot_id = %agent.slot_id, effort = value, %error, "routed effort switch failed");
+                }
+            }
+        }
+    }
+
     /// Phase 3.1 / 3.2 / 3.5: Deterministically assign ready, unassigned tasks
     /// to idle worker slots without waking the Lead.
     ///
@@ -3902,23 +4017,9 @@ impl TeamSessionService {
                 }
             };
 
-            if let Some(ref model) = assignment.routed_model {
-                let current_model = agents
-                    .iter()
-                    .find(|a| a.slot_id == assignment.target_slot_id)
-                    .map(|a| a.model.as_str())
-                    .unwrap_or("");
-                if current_model != model.as_str() {
-                    let _ = self
-                        .persist_member_model_selection(
-                            &user_id,
-                            team_id,
-                            &assignment.target_slot_id,
-                            model,
-                            ModelPersistTrigger::ExplicitRequest,
-                        )
-                        .await;
-                }
+            if let Some(agent) = agents.iter().find(|a| a.slot_id == assignment.target_slot_id) {
+                self.apply_routed_worker_settings(&user_id, team_id, agent, &assignment)
+                    .await;
             }
 
             let notice = format!(
@@ -3966,7 +4067,7 @@ impl TeamSessionService {
                 team_id,
                 task_id = %assignment.task_id,
                 slot_id = %assignment.target_slot_id,
-                routed_model = ?assignment.routed_model,
+                routed_models = ?assignment.routed_models,
                 routed_effort = ?assignment.routed_effort,
                 "auto-dispatched ready task to idle worker"
             );
@@ -6120,6 +6221,86 @@ mod tests {
             .find(|option| option.id == "model")
             .expect("model config option");
         assert_eq!(model.current_value.as_deref(), Some("claude"));
+    }
+
+    fn routed_assignment(
+        slot_id: &str,
+        models: &[(&str, bool)],
+        effort: Option<&str>,
+    ) -> crate::dispatcher::DispatchAssignment {
+        crate::dispatcher::DispatchAssignment {
+            task_id: "task-1".into(),
+            target_slot_id: slot_id.into(),
+            routed_models: models
+                .iter()
+                .map(|(model, provider_scoped)| crate::dispatcher::RoutedModel {
+                    model: (*model).into(),
+                    provider_scoped: *provider_scoped,
+                })
+                .collect(),
+            routed_effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_settings_apply_effort_but_skip_a_model_the_worker_does_not_offer() {
+        let (svc, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Routed Codex"))
+            .await
+            .unwrap();
+        let conversation_id = created.assistants[0].conversation_id.clone();
+        conv_repo.set_extra_value(
+            &conversation_id,
+            "mock_offered_models",
+            serde_json::json!(["claude", "gpt-6.2-sol", "gpt-6-luna"]),
+        );
+        conv_repo.set_extra_value(
+            &conversation_id,
+            "mock_effort_options",
+            serde_json::json!(["low", "medium", "high"]),
+        );
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let agent = team.agents[0].clone();
+
+        // A generic "sonnet" template entry must not land on a backend without it.
+        let assignment = routed_assignment(&agent.slot_id, &[("sonnet", false)], Some("high"));
+        svc.apply_routed_worker_settings("user-test", &created.id, &agent, &assignment)
+            .await;
+
+        let extra = conv_repo.get_extra(&conversation_id).unwrap();
+        assert_eq!(extra["current_model_id"], "claude", "model must be left alone");
+        assert_eq!(extra["effort"], "high", "routed effort must be applied");
+    }
+
+    #[tokio::test]
+    async fn routed_settings_switch_to_an_offered_model_and_persist_it() {
+        let (svc, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", single_agent_team_request("Routed Claude"))
+            .await
+            .unwrap();
+        let conversation_id = created.assistants[0].conversation_id.clone();
+        conv_repo.set_extra_value(
+            &conversation_id,
+            "mock_offered_models",
+            serde_json::json!(["claude", "sonnet", "haiku"]),
+        );
+        let team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let agent = team.agents[0].clone();
+
+        let assignment = routed_assignment(&agent.slot_id, &[("gpt-6-luna", false), ("haiku", false)], Some("high"));
+        svc.apply_routed_worker_settings("user-test", &created.id, &agent, &assignment)
+            .await;
+
+        let extra = conv_repo.get_extra(&conversation_id).unwrap();
+        assert_eq!(extra["current_model_id"], "haiku");
+        assert!(
+            extra.get("effort").is_none(),
+            "no thought-level option, so effort is skipped"
+        );
+        let reloaded = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        assert_eq!(reloaded.agents[0].model, "haiku", "roster must follow the switch");
     }
 
     #[tokio::test]

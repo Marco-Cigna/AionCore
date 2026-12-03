@@ -9,8 +9,46 @@ use crate::types::{TaskStatus, TeamAgent, TeamTask, TeammateRole, TeammateStatus
 pub struct DispatchAssignment {
     pub task_id: String,
     pub target_slot_id: String,
-    pub routed_model: Option<String>,
+    /// Template model candidates for the target worker, best first. The
+    /// runtime applies the first one the worker's backend actually offers.
+    pub routed_models: Vec<RoutedModel>,
     pub routed_effort: Option<String>,
+}
+
+/// One template model candidate for a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedModel {
+    pub model: String,
+    /// True when the template entry is scoped to the worker's backend
+    /// (`<backend>:<class>`). Generic class entries carry no provider, so they
+    /// must only be applied when the backend is known to offer that model.
+    pub provider_scoped: bool,
+}
+
+/// Picks the model to apply from `candidates`, given the models the worker's
+/// backend offers (`None` when that list is unknown).
+///
+/// A Claude model name in a generic class entry must never be pushed onto a
+/// Codex worker, so generic entries need confirmation from the offered list.
+/// Provider-scoped entries are trusted when the list is unknown.
+pub fn choose_routed_model<'a>(candidates: &'a [RoutedModel], offered: Option<&[String]>) -> Option<&'a str> {
+    candidates
+        .iter()
+        .find(|candidate| match offered {
+            Some(models) if !models.is_empty() => models.iter().any(|m| m == &candidate.model),
+            _ => candidate.provider_scoped,
+        })
+        .map(|candidate| candidate.model.as_str())
+}
+
+/// Picks the effort value to apply, given the worker's thought-level choices.
+/// Returns `None` when the backend does not offer that exact value.
+pub fn choose_routed_effort<'a>(effort: Option<&str>, offered: &'a [String]) -> Option<&'a str> {
+    let effort = effort?;
+    offered
+        .iter()
+        .find(|value| value.eq_ignore_ascii_case(effort))
+        .map(String::as_str)
 }
 
 /// Normalizes a workspace-relative path/glob into a canonical prefix for overlap checks.
@@ -64,21 +102,49 @@ pub fn resolve_template_for_kind(
 
 /// Resolves the model name for a `(template, backend, task_class)` triple (Phase 3.2).
 ///
-/// Lookup order: `<backend>:<class>` → `<class>` → `standard`.
+/// Lookup order: `<backend>:<class>` → `<class>` → `standard`. Returns the
+/// first non-empty entry without checking that the backend offers it; the
+/// runtime should use [`model_candidates_for_task`] + [`choose_routed_model`].
 pub fn resolve_model_for_task(
     template: &TeamRoleTemplate,
     backend: &str,
     task_class: Option<TeamTaskClass>,
 ) -> Option<String> {
+    model_candidates_for_task(template, backend, task_class)
+        .into_iter()
+        .next()
+        .map(|candidate| candidate.model)
+}
+
+/// All template model candidates for a worker, best first:
+/// `<backend>:<class>` → `<backend>:standard` → `<class>` → `standard`.
+pub fn model_candidates_for_task(
+    template: &TeamRoleTemplate,
+    backend: &str,
+    task_class: Option<TeamTaskClass>,
+) -> Vec<RoutedModel> {
     let class_key = task_class.unwrap_or_default().as_str();
-    let provider_scoped = format!("{}:{class_key}", backend.trim().to_ascii_lowercase());
-    template
-        .models_by_class
-        .get(&provider_scoped)
-        .or_else(|| template.models_by_class.get(class_key))
-        .or_else(|| template.models_by_class.get("standard"))
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let backend = backend.trim().to_ascii_lowercase();
+    let keys = [
+        (format!("{backend}:{class_key}"), true),
+        (format!("{backend}:standard"), true),
+        (class_key.to_owned(), false),
+        ("standard".to_owned(), false),
+    ];
+    let mut out: Vec<RoutedModel> = Vec::new();
+    for (key, provider_scoped) in keys {
+        let Some(model) = template.models_by_class.get(&key).map(|s| s.trim()) else {
+            continue;
+        };
+        if model.is_empty() || out.iter().any(|c| c.model == model) {
+            continue;
+        }
+        out.push(RoutedModel {
+            model: model.to_owned(),
+            provider_scoped,
+        });
+    }
+    out
 }
 
 /// Clamps reasoning effort from a template so workers never default to `max` (Phase 3.2).
@@ -253,13 +319,15 @@ pub fn select_ready_dispatch_assignments(
         active_in_progress.push(task);
 
         let template = resolve_template_for_kind(settings, task.kind);
-        let routed_model = template.and_then(|t| resolve_model_for_task(t, &target_agent.backend, task.task_class));
+        let routed_models = template
+            .map(|t| model_candidates_for_task(t, &target_agent.backend, task.task_class))
+            .unwrap_or_default();
         let routed_effort = template.and_then(resolve_effort_for_task);
 
         assignments.push(DispatchAssignment {
             task_id: task.id.clone(),
             target_slot_id: target_agent.slot_id.clone(),
-            routed_model,
+            routed_models,
             routed_effort,
         });
     }
@@ -376,7 +444,13 @@ mod tests {
         );
         assert_eq!(assignments.len(), 2);
         assert_eq!(assignments[0].task_id, "t1");
-        assert_eq!(assignments[0].routed_model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(
+            assignments[0].routed_models,
+            vec![RoutedModel {
+                model: "claude-sonnet".into(),
+                provider_scoped: false
+            }]
+        );
         assert_eq!(
             assignments[0].routed_effort.as_deref(),
             Some("high"),
@@ -395,6 +469,76 @@ mod tests {
             &["aionui-team", "chrome-devtools", "github", "office"],
         );
         assert_eq!(kept, vec!["aionui-team", "github"]);
+    }
+
+    fn template_with_models(entries: &[(&str, &str)]) -> TeamRoleTemplate {
+        TeamRoleTemplate {
+            kind: TeamTaskKind::Implement,
+            name: "Implementer".into(),
+            prompt: String::new(),
+            rules: String::new(),
+            skills: vec![],
+            mcp_allowlist: vec![],
+            models_by_class: entries.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            reasoning_effort: Some("medium".into()),
+        }
+    }
+
+    #[test]
+    fn model_candidates_prefer_backend_scoped_entries() {
+        let tpl = template_with_models(&[
+            ("standard", "sonnet"),
+            ("complex", "opus"),
+            ("codex:complex", "gpt-6.2-sol"),
+            ("codex:standard", "gpt-6-luna"),
+        ]);
+        let codex = model_candidates_for_task(&tpl, "Codex", Some(TeamTaskClass::Complex));
+        let names: Vec<&str> = codex.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(names, vec!["gpt-6.2-sol", "gpt-6-luna", "opus", "sonnet"]);
+        assert!(codex[0].provider_scoped && codex[1].provider_scoped);
+        assert!(!codex[2].provider_scoped && !codex[3].provider_scoped);
+
+        let claude = model_candidates_for_task(&tpl, "claude", Some(TeamTaskClass::Complex));
+        let names: Vec<&str> = claude.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(names, vec!["opus", "sonnet"]);
+    }
+
+    #[test]
+    fn generic_claude_model_is_never_applied_to_a_codex_worker() {
+        let tpl = template_with_models(&[("standard", "sonnet"), ("mechanical", "haiku")]);
+        let candidates = model_candidates_for_task(&tpl, "codex", Some(TeamTaskClass::Mechanical));
+        let codex_models = vec!["gpt-6.2-sol".to_owned(), "gpt-6-luna".to_owned()];
+        assert_eq!(choose_routed_model(&candidates, Some(&codex_models)), None);
+        // Unknown model list: generic entries are not trusted either.
+        assert_eq!(choose_routed_model(&candidates, None), None);
+
+        let claude_models = vec!["default".to_owned(), "sonnet".to_owned(), "haiku".to_owned()];
+        let candidates = model_candidates_for_task(&tpl, "claude", Some(TeamTaskClass::Mechanical));
+        assert_eq!(choose_routed_model(&candidates, Some(&claude_models)), Some("haiku"));
+    }
+
+    #[test]
+    fn provider_scoped_model_is_trusted_only_when_the_list_is_unknown_or_offers_it() {
+        let tpl = template_with_models(&[("codex:standard", "gpt-6-luna")]);
+        let candidates = model_candidates_for_task(&tpl, "codex", None);
+        assert_eq!(choose_routed_model(&candidates, None), Some("gpt-6-luna"));
+        let offered = vec!["gpt-6-luna".to_owned()];
+        assert_eq!(choose_routed_model(&candidates, Some(&offered)), Some("gpt-6-luna"));
+        let other = vec!["gpt-6.2-sol".to_owned()];
+        assert_eq!(choose_routed_model(&candidates, Some(&other)), None);
+    }
+
+    #[test]
+    fn routed_effort_requires_a_matching_thought_level_choice() {
+        let offered = vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+        ];
+        assert_eq!(choose_routed_effort(Some("high"), &offered), Some("high"));
+        assert_eq!(choose_routed_effort(Some("high"), &["minimal".to_owned()]), None);
+        assert_eq!(choose_routed_effort(None, &offered), None);
     }
 
     #[test]
