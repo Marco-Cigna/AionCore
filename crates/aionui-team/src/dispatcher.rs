@@ -147,6 +147,38 @@ pub fn model_candidates_for_task(
     out
 }
 
+/// Worker backends a template prefers for a task, best first:
+/// `agents_by_class[<class>]` → `agents_by_class["standard"]` → none.
+pub fn preferred_agents_for_task(template: Option<&TeamRoleTemplate>, task_class: Option<TeamTaskClass>) -> Vec<String> {
+    let Some(template) = template else {
+        return Vec::new();
+    };
+    let class_key = task_class.unwrap_or_default().as_str();
+    template
+        .agents_by_class
+        .get(class_key)
+        .or_else(|| template.agents_by_class.get("standard"))
+        .map(|list| {
+            list.iter()
+                .map(|backend| backend.trim().to_ascii_lowercase())
+                .filter(|backend| !backend.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Index of the free worker to use among those `eligible`: the first one whose
+/// backend is earliest in `preferred`, else the first eligible one (slot order).
+fn pick_worker(free: &[&TeamAgent], preferred: &[String], eligible: impl Fn(&TeamAgent) -> bool) -> Option<usize> {
+    preferred
+        .iter()
+        .find_map(|backend| {
+            free.iter()
+                .position(|w| eligible(w) && w.backend.trim().eq_ignore_ascii_case(backend))
+        })
+        .or_else(|| free.iter().position(|w| eligible(w)))
+}
+
 /// Clamps reasoning effort from a template so workers never default to `max` (Phase 3.2).
 pub fn resolve_effort_for_task(template: &TeamRoleTemplate) -> Option<String> {
     let raw = template.reasoning_effort.as_deref()?.trim().to_ascii_lowercase();
@@ -279,25 +311,21 @@ pub fn select_ready_dispatch_assignments(
             .and_then(|m| m.get("author_slot_id"))
             .and_then(serde_json::Value::as_str);
 
+        let template = resolve_template_for_kind(settings, task.kind);
+        let preferred = preferred_agents_for_task(template, task.task_class);
+        let is_reviewer = |w: &TeamAgent| w.name.to_ascii_lowercase().contains("review");
+
         let target_agent = {
             let picked_idx = if task.kind == Some(TeamTaskKind::Review) {
                 // Prefer an independent reviewer (never the author slot; prefer name containing "review").
-                free_workers
-                    .iter()
-                    .position(|w| {
-                        author_slot != Some(w.slot_id.as_str()) && w.name.to_ascii_lowercase().contains("review")
-                    })
-                    .or_else(|| {
-                        free_workers
-                            .iter()
-                            .position(|w| author_slot != Some(w.slot_id.as_str()))
-                    })
+                pick_worker(&free_workers, &preferred, |w| {
+                    author_slot != Some(w.slot_id.as_str()) && is_reviewer(w)
+                })
+                .or_else(|| pick_worker(&free_workers, &preferred, |w| author_slot != Some(w.slot_id.as_str())))
             } else {
                 // Prefer generalist workers over dedicated reviewer slots for non-review tasks.
-                free_workers
-                    .iter()
-                    .position(|w| !w.name.to_ascii_lowercase().contains("review"))
-                    .or_else(|| free_workers.iter().position(|_| true))
+                pick_worker(&free_workers, &preferred, |w| !is_reviewer(w))
+                    .or_else(|| pick_worker(&free_workers, &preferred, |_| true))
             };
             let Some(idx) = picked_idx else {
                 continue;
@@ -318,7 +346,6 @@ pub fn select_ready_dispatch_assignments(
         }
         active_in_progress.push(task);
 
-        let template = resolve_template_for_kind(settings, task.kind);
         let routed_models = template
             .map(|t| model_candidates_for_task(t, &target_agent.backend, task.task_class))
             .unwrap_or_default();
@@ -433,6 +460,7 @@ mod tests {
             mcp_allowlist: vec!["github".into()],
             models_by_class: models,
             reasoning_effort: Some("max".into()),
+            agents_by_class: BTreeMap::new(),
         });
 
         let held: HashSet<String> = ["gradle".into()].into_iter().collect();
@@ -481,7 +509,85 @@ mod tests {
             mcp_allowlist: vec![],
             models_by_class: entries.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
             reasoning_effort: Some("medium".into()),
+            agents_by_class: BTreeMap::new(),
         }
+    }
+
+    fn worker_on(slot_id: &str, name: &str, backend: &str) -> TeamAgent {
+        TeamAgent {
+            backend: backend.into(),
+            ..worker(slot_id, name, TeammateStatus::Idle)
+        }
+    }
+
+    #[test]
+    fn dispatcher_prefers_template_agent_backends() {
+        let agents = vec![
+            worker_on("a1", "Worker-1", "claude"),
+            worker_on("a2", "Worker-2", "claude"),
+            worker_on("b1", "Codex-1", "codex"),
+            worker_on("c1", "Gemini-1", "antigravity"),
+            worker_on("r1", "Reviewer", "codex"),
+        ];
+        let mut implement = template_with_models(&[]);
+        implement.agents_by_class = [
+            ("complex".to_owned(), vec!["claude".to_owned()]),
+            ("standard".to_owned(), vec!["codex".to_owned(), "claude".to_owned()]),
+        ]
+        .into_iter()
+        .collect();
+        let mut test_tpl = template_with_models(&[]);
+        test_tpl.kind = TeamTaskKind::Test;
+        test_tpl.agents_by_class = [("standard".to_owned(), vec!["Antigravity".to_owned()])]
+            .into_iter()
+            .collect();
+        let settings = TeamEfficiencySettings {
+            max_workers: 10,
+            role_templates: vec![implement, test_tpl],
+            ..Default::default()
+        };
+
+        let mut complex = task("t-complex", TaskStatus::Pending);
+        complex.task_class = Some(TeamTaskClass::Complex);
+        let mechanical = {
+            let mut t = task("t-mech", TaskStatus::Pending);
+            t.task_class = Some(TeamTaskClass::Mechanical);
+            t
+        };
+        let mut testing = task("t-test", TaskStatus::Pending);
+        testing.kind = Some(TeamTaskKind::Test);
+        let standard2 = task("t-std2", TaskStatus::Pending);
+
+        let assignments = select_ready_dispatch_assignments(
+            &[complex, mechanical, testing, standard2],
+            &agents,
+            &settings,
+            &HashSet::new(),
+        );
+        let by_task: HashMap<&str, &str> = assignments
+            .iter()
+            .map(|a| (a.task_id.as_str(), a.target_slot_id.as_str()))
+            .collect();
+        assert_eq!(by_task["t-complex"], "a1", "complex prefers claude");
+        assert_eq!(by_task["t-mech"], "b1", "mechanical falls back to the standard list: codex first");
+        assert_eq!(by_task["t-test"], "c1", "test prefers antigravity (case-insensitive)");
+        assert_eq!(
+            by_task["t-std2"], "a2",
+            "the only free codex generalist is taken, so the next preference (claude) wins, never the Reviewer"
+        );
+    }
+
+    #[test]
+    fn dispatcher_without_agent_preference_keeps_slot_order() {
+        let agents = vec![worker_on("b1", "Codex-1", "codex"), worker_on("a1", "Worker-1", "claude")];
+        let settings = TeamEfficiencySettings {
+            max_workers: 10,
+            role_templates: vec![template_with_models(&[])],
+            ..Default::default()
+        };
+        let assignments =
+            select_ready_dispatch_assignments(&[task("t1", TaskStatus::Pending)], &agents, &settings, &HashSet::new());
+        assert_eq!(assignments[0].target_slot_id, "a1", "slot order (a1 < b1) when no preference is set");
     }
 
     #[test]

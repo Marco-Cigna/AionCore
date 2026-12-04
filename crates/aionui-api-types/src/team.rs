@@ -764,6 +764,12 @@ pub struct TeamRoleTemplate {
     /// Reasoning effort (`low` | `medium` | `high`; defaults to `medium`, never `max`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Worker agent backends auto-dispatch prefers for this kind, best first, keyed by
+    /// `mechanical` / `standard` / `complex` (`standard` is the fallback), e.g.
+    /// `{"standard": ["codex", "claude"]}`. A free worker of an earlier backend wins;
+    /// with none free, any free worker is used. Empty = no preference (slot order).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agents_by_class: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Per-team efficiency controls (stored as JSON in `teams.efficiency_settings`).
