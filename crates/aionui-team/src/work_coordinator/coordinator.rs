@@ -19,6 +19,7 @@ pub(super) struct EnqueueLeaseRecord {
 pub(super) struct ActiveBatch {
     pub(super) batch: WorkBatch,
     pub(super) turn_id: Option<String>,
+    pub(super) task_id: Option<String>,
     pub(super) started_at_ms: Option<aionui_common::TimestampMs>,
 }
 
@@ -589,6 +590,7 @@ impl SlotWorkCoordinator {
         slot.active = Some(ActiveBatch {
             batch: batch.clone(),
             turn_id: None,
+            task_id: None,
             started_at_ms: None,
         });
         let slot_snapshot = Self::slot_snapshot_locked(&state, slot_id);
@@ -692,7 +694,7 @@ impl SlotWorkCoordinator {
         }
     }
 
-    pub(crate) fn mark_started(&self, batch: &WorkBatch, turn_id: &str) -> StartCommitResult {
+    pub(crate) fn mark_started(&self, batch: &WorkBatch, turn_id: &str, task_id: Option<&str>) -> StartCommitResult {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             let was_cancelled = batch.intent_ids.iter().all(|intent_id| {
@@ -726,6 +728,7 @@ impl SlotWorkCoordinator {
             .and_then(|slot| slot.active.as_mut())
         {
             active.turn_id = Some(turn_id.to_owned());
+            active.task_id = task_id.map(str::to_owned);
             active.started_at_ms = Some(now_ms());
         }
         let slot_snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);

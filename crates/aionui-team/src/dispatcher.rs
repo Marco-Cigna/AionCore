@@ -149,7 +149,10 @@ pub fn model_candidates_for_task(
 
 /// Worker backends a template prefers for a task, best first:
 /// `agents_by_class[<class>]` → `agents_by_class["standard"]` → none.
-pub fn preferred_agents_for_task(template: Option<&TeamRoleTemplate>, task_class: Option<TeamTaskClass>) -> Vec<String> {
+pub fn preferred_agents_for_task(
+    template: Option<&TeamRoleTemplate>,
+    task_class: Option<TeamTaskClass>,
+) -> Vec<String> {
     let Some(template) = template else {
         return Vec::new();
     };
@@ -229,19 +232,35 @@ pub fn select_ready_dispatch_assignments(
     settings: &TeamEfficiencySettings,
     held_resources: &HashSet<String>,
 ) -> Vec<DispatchAssignment> {
+    select_ready_dispatch_assignments_with_suspended_slots(tasks, agents, settings, held_resources, &HashSet::new())
+}
+
+pub(crate) fn select_ready_dispatch_assignments_with_suspended_slots(
+    tasks: &[TeamTask],
+    agents: &[TeamAgent],
+    settings: &TeamEfficiencySettings,
+    held_resources: &HashSet<String>,
+    suspended_slots: &HashSet<String>,
+) -> Vec<DispatchAssignment> {
     if settings.paused || !settings.auto_dispatch {
         return Vec::new();
     }
 
     let status_by_id: HashMap<&str, TaskStatus> = tasks.iter().map(|t| (t.id.as_str(), t.status)).collect();
 
-    let mut active_in_progress: Vec<&TeamTask> = tasks.iter().filter(|t| t.status == TaskStatus::InProgress).collect();
+    let active_in_progress: Vec<&TeamTask> = tasks.iter().filter(|t| t.status == TaskStatus::InProgress).collect();
     let max_workers = usize::try_from(settings.max_workers.max(1)).unwrap_or(2);
-    if active_in_progress.len() >= max_workers {
+    // A suspended owner cannot execute a task but still holds its resource and path reservations.
+    let occupied_slots = active_in_progress
+        .iter()
+        .filter(|task| task.owner.as_ref().is_none_or(|owner| !suspended_slots.contains(owner)))
+        .count();
+    if occupied_slots >= max_workers {
         return Vec::new();
     }
 
     let mut busy_slots: HashSet<String> = active_in_progress.iter().filter_map(|t| t.owner.clone()).collect();
+    busy_slots.extend(suspended_slots.iter().cloned());
     for agent in agents {
         if matches!(
             agent.status,
@@ -277,7 +296,7 @@ pub fn select_ready_dispatch_assignments(
         .iter()
         .filter(|t| t.status == TaskStatus::Pending && t.owner.as_deref().is_none_or(str::is_empty))
     {
-        if active_in_progress.len() + assignments.len() >= max_workers {
+        if occupied_slots + assignments.len() >= max_workers {
             break;
         }
         // Check all dependencies are Completed.
@@ -344,7 +363,6 @@ pub fn select_ready_dispatch_assignments(
         if !task_paths.is_empty() {
             chosen_owned_paths.push(task_paths.to_vec());
         }
-        active_in_progress.push(task);
 
         let routed_models = template
             .map(|t| model_candidates_for_task(t, &target_agent.backend, task.task_class))
@@ -499,6 +517,34 @@ mod tests {
         assert_eq!(kept, vec!["aionui-team", "github"]);
     }
 
+    #[test]
+    fn paused_owner_frees_a_worker_slot_but_keeps_its_resource_reservation() {
+        let agents = vec![
+            worker("w1", "Worker 1", TeammateStatus::Idle),
+            worker("w2", "Worker 2", TeammateStatus::Idle),
+        ];
+        let mut suspended = task("suspended", TaskStatus::InProgress);
+        suspended.owner = Some("w1".into());
+        suspended.exclusive_resource = Some("build".into());
+        let mut conflicting = task("conflict", TaskStatus::Pending);
+        conflicting.exclusive_resource = Some("build".into());
+        let settings = TeamEfficiencySettings {
+            max_workers: 1,
+            ..Default::default()
+        };
+
+        let assignments = select_ready_dispatch_assignments_with_suspended_slots(
+            &[suspended, conflicting, task("ready", TaskStatus::Pending)],
+            &agents,
+            &settings,
+            &HashSet::new(),
+            &HashSet::from(["w1".to_owned()]),
+        );
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(assignments[0].task_id, "ready");
+        assert_eq!(assignments[0].target_slot_id, "w2");
+    }
+
     fn template_with_models(entries: &[(&str, &str)]) -> TeamRoleTemplate {
         TeamRoleTemplate {
             kind: TeamTaskKind::Implement,
@@ -569,7 +615,10 @@ mod tests {
             .map(|a| (a.task_id.as_str(), a.target_slot_id.as_str()))
             .collect();
         assert_eq!(by_task["t-complex"], "a1", "complex prefers claude");
-        assert_eq!(by_task["t-mech"], "b1", "mechanical falls back to the standard list: codex first");
+        assert_eq!(
+            by_task["t-mech"], "b1",
+            "mechanical falls back to the standard list: codex first"
+        );
         assert_eq!(by_task["t-test"], "c1", "test prefers antigravity (case-insensitive)");
         assert_eq!(
             by_task["t-std2"], "a2",
@@ -579,7 +628,10 @@ mod tests {
 
     #[test]
     fn dispatcher_without_agent_preference_keeps_slot_order() {
-        let agents = vec![worker_on("b1", "Codex-1", "codex"), worker_on("a1", "Worker-1", "claude")];
+        let agents = vec![
+            worker_on("b1", "Codex-1", "codex"),
+            worker_on("a1", "Worker-1", "claude"),
+        ];
         let settings = TeamEfficiencySettings {
             max_workers: 10,
             role_templates: vec![template_with_models(&[])],
@@ -587,7 +639,10 @@ mod tests {
         };
         let assignments =
             select_ready_dispatch_assignments(&[task("t1", TaskStatus::Pending)], &agents, &settings, &HashSet::new());
-        assert_eq!(assignments[0].target_slot_id, "a1", "slot order (a1 < b1) when no preference is set");
+        assert_eq!(
+            assignments[0].target_slot_id, "a1",
+            "slot order (a1 < b1) when no preference is set"
+        );
     }
 
     #[test]

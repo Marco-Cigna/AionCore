@@ -289,6 +289,7 @@ impl TeamRunManager {
             queued_foreground_count: slot.queued_foreground_count,
             queued_background_count: slot.queued_background_count,
             active_turn_id: slot.active_turn_id.clone(),
+            active_task_id: slot.active_task_id.clone(),
             active_turn_started_at_ms: slot.active_turn_started_at_ms,
             active_turn_elapsed_ms,
             active_turn_slow: active_turn_elapsed_ms.map(|elapsed| elapsed >= ACTIVE_TURN_SLOW_THRESHOLD_MS),

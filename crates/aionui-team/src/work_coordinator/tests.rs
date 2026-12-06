@@ -83,7 +83,7 @@ fn run_less_batch_lifecycle_publishes_per_slot_work_snapshots() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("run-less batch must be claimable");
     };
-    coordinator.mark_started(&batch, "turn-1");
+    coordinator.mark_started(&batch, "turn-1", None);
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
 
     let snaps = recorder.slot_work.lock().unwrap();
@@ -254,7 +254,10 @@ fn enqueue_during_running_batch_waits_for_next_batch() {
     let ReconcileDecision::Claim(first) = coordinator.next("lead-1") else {
         panic!("first message must be claimable");
     };
-    assert_eq!(coordinator.mark_started(&first, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&first, "turn-1", None),
+        StartCommitResult::Accepted
+    );
 
     enqueue(&coordinator, WorkSource::UserMessage, "m2");
     let active = coordinator.slot_snapshot("lead-1").unwrap();
@@ -325,7 +328,7 @@ fn cancelled_batch_rejects_a_late_start_by_cancelling_it_immediately() {
         CommitResult::Committed
     );
     assert_eq!(
-        coordinator.mark_started(&batch, "turn-late"),
+        coordinator.mark_started(&batch, "turn-late", None),
         StartCommitResult::CancelImmediately
     );
 }
@@ -475,7 +478,10 @@ fn remove_cancels_queued_and_running_work_and_rejects_new_enqueue() {
     let ReconcileDecision::Claim(first) = coordinator.next("lead-1") else {
         panic!("first message must be claimable");
     };
-    assert_eq!(coordinator.mark_started(&first, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&first, "turn-1", None),
+        StartCommitResult::Accepted
+    );
     enqueue(&coordinator, WorkSource::UserMessage, "m2");
 
     let removed = coordinator.remove_slot("lead-1");
@@ -511,11 +517,11 @@ fn stale_generation_and_operation_cannot_commit() {
     stale_operation.operation_id += 1;
 
     assert_eq!(
-        coordinator.mark_started(&stale_generation, "turn-stale"),
+        coordinator.mark_started(&stale_generation, "turn-stale", None),
         StartCommitResult::StaleOwner
     );
     assert_eq!(
-        coordinator.mark_started(&stale_operation, "turn-stale"),
+        coordinator.mark_started(&stale_operation, "turn-stale", None),
         StartCommitResult::StaleOwner
     );
     assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().active_batch, Some(batch));
@@ -644,7 +650,10 @@ fn observed_messages_complete_with_the_active_batch_and_do_not_requeue() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("initial message must be claimable");
     };
-    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&batch, "turn-1", None),
+        StartCommitResult::Accepted
+    );
     enqueue(&coordinator, WorkSource::UserMessage, "late");
 
     let observed = coordinator.observe_messages("lead-1", &batch.batch_id, &["initial".into(), "late".into()]);
@@ -683,7 +692,7 @@ fn observed_messages_remain_queued_when_the_active_batch_fails() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("initial message must be claimable");
     };
-    coordinator.mark_started(&batch, "turn-1");
+    coordinator.mark_started(&batch, "turn-1", None);
     enqueue(&coordinator, WorkSource::UserMessage, "late");
     coordinator.observe_messages("lead-1", &batch.batch_id, &["late".into()]);
 
@@ -704,7 +713,7 @@ fn observed_messages_remain_queued_when_the_active_batch_is_cancelled_or_interru
         let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
             panic!("initial message must be claimable");
         };
-        coordinator.mark_started(&batch, "turn-1");
+        coordinator.mark_started(&batch, "turn-1", None);
         enqueue(&coordinator, WorkSource::UserMessage, "late");
         coordinator.observe_messages("lead-1", &batch.batch_id, &["late".into()]);
 
@@ -740,7 +749,7 @@ fn observations_from_a_replaced_turn_are_dropped_instead_of_rebound() {
     let ReconcileDecision::Claim(first) = coordinator.next("lead-1") else {
         panic!("initial message must be claimable");
     };
-    coordinator.mark_started(&first, "turn-1");
+    coordinator.mark_started(&first, "turn-1", None);
     enqueue(&coordinator, WorkSource::UserMessage, "late");
 
     // The turn the agent was reading in gets cancelled, and the next batch takes over.
@@ -751,7 +760,7 @@ fn observations_from_a_replaced_turn_are_dropped_instead_of_rebound() {
     let ReconcileDecision::Claim(second) = coordinator.next("lead-1") else {
         panic!("late message must start the next batch");
     };
-    coordinator.mark_started(&second, "turn-2");
+    coordinator.mark_started(&second, "turn-2", None);
     assert_ne!(first.batch_id, second.batch_id);
 
     // The in-flight tool call finally lands, still carrying the old batch id.
@@ -798,7 +807,7 @@ fn messages_arriving_after_observation_are_left_for_the_next_batch() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("initial message must be claimable");
     };
-    coordinator.mark_started(&batch, "turn-1");
+    coordinator.mark_started(&batch, "turn-1", None);
     enqueue(&coordinator, WorkSource::UserMessage, "observed");
     coordinator.observe_messages("lead-1", &batch.batch_id, &["observed".into()]);
     enqueue(&coordinator, WorkSource::UserMessage, "after-read");
@@ -820,12 +829,16 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
         panic!("first message must be claimable");
     };
     assert_eq!(
-        coordinator.mark_started(&running, "turn-1"),
+        coordinator.mark_started(&running, "turn-1", Some("task-1")),
         StartCommitResult::Accepted
     );
     enqueue(&coordinator, WorkSource::McpSendMessage, "retained");
     recorder.slot_work.lock().unwrap().clear();
 
+    assert_eq!(
+        coordinator.slot_snapshot("lead-1").unwrap().active_task_id.as_deref(),
+        Some("task-1")
+    );
     let paused = coordinator.pause_slot("lead-1");
     assert_eq!(paused.cancel_target.unwrap().batch, running);
     {
@@ -833,6 +846,7 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].state, SlotPhase::Paused);
         assert_eq!(snapshots[0].active_turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(snapshots[0].active_task_id.as_deref(), Some("task-1"));
     }
     assert_eq!(
         coordinator.cancel_batch(&running, "slot_paused"),
@@ -843,6 +857,7 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[1].state, SlotPhase::Paused);
         assert_eq!(snapshots[1].active_turn_id, None);
+        assert_eq!(snapshots[1].active_task_id, None);
     }
     assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
     assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().queued_background_count, 1);
@@ -1023,7 +1038,10 @@ fn lead_intervention_interrupts_active_batch_and_runs_before_retained_queue() {
     let ReconcileDecision::Claim(active) = coordinator.next("lead-1") else {
         panic!("active work must be claimed");
     };
-    assert_eq!(coordinator.mark_started(&active, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&active, "turn-1", None),
+        StartCommitResult::Accepted
+    );
     enqueue(&coordinator, WorkSource::UserIntervention, "older-queued");
     enqueue(&coordinator, WorkSource::LeadIntervention, "replacement");
 
@@ -1076,7 +1094,7 @@ fn starting_batch_interrupt_defers_stream_cancel_until_late_start_callback() {
     let result = coordinator.interrupt_batch(&starting, None, "replacement".into());
     assert_eq!(result.commit_result, CommitResult::Committed);
     assert_eq!(
-        coordinator.mark_started(&starting, "late-turn"),
+        coordinator.mark_started(&starting, "late-turn", None),
         StartCommitResult::CancelImmediately
     );
     assert_eq!(
@@ -1166,7 +1184,10 @@ fn command_intent_is_claimed_alone_not_merged() {
         vec!["c1"],
         "command must not merge later messages"
     );
-    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&batch, "turn-1", None),
+        StartCommitResult::Accepted
+    );
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
 
     // The trailing ordinary messages merge as usual once the command completes.
@@ -1202,7 +1223,10 @@ fn plain_batch_merge_stops_at_command() {
         vec!["m1", "m2"],
         "merge must stop before the command"
     );
-    assert_eq!(coordinator.mark_started(&first, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&first, "turn-1", None),
+        StartCommitResult::Accepted
+    );
     assert_eq!(coordinator.complete_batch(&first), CommitResult::Committed);
 
     let ReconcileDecision::Claim(command) = coordinator.next("lead-1") else {
@@ -1223,7 +1247,10 @@ fn command_during_running_batch_queues_without_preemption() {
         panic!("first message must be claimable");
     };
     assert!(!first.is_command);
-    assert_eq!(coordinator.mark_started(&first, "turn-1"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&first, "turn-1", None),
+        StartCommitResult::Accepted
+    );
 
     // Command arrives mid-turn: it must NOT preempt the running batch.
     enqueue(&coordinator, WorkSource::UserCommand, "c2");
@@ -1269,7 +1296,10 @@ fn delivery_failure_notification_guard_fires_once_until_success_or_clear() {
         panic!("expected batch claim");
     };
     assert_eq!(batch.primary_work_source, WorkSource::McpSendMessage);
-    assert_eq!(coordinator.mark_started(&batch, "turn-ok"), StartCommitResult::Accepted);
+    assert_eq!(
+        coordinator.mark_started(&batch, "turn-ok", None),
+        StartCommitResult::Accepted
+    );
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
     assert!(
         coordinator.mark_delivery_failure_notified("worker-1"),

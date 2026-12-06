@@ -161,7 +161,7 @@ fn mcp_message_inherits_the_callers_running_batch_causality() {
     let ReconcileDecision::Claim(user_batch) = coordinator.next("lead-1") else {
         panic!("user batch must be claimed");
     };
-    coordinator.mark_started(&user_batch, "turn-user");
+    coordinator.mark_started(&user_batch, "turn-user", None);
     let inherited = coordinator
         .acquire_enqueue(EnqueueRequest {
             slot_id: "worker-1".into(),
@@ -190,7 +190,7 @@ fn mcp_message_inherits_the_callers_running_batch_causality() {
     let ReconcileDecision::Claim(background_batch) = coordinator.next("worker-1") else {
         panic!("background batch must be claimed");
     };
-    coordinator.mark_started(&background_batch, "turn-background");
+    coordinator.mark_started(&background_batch, "turn-background", None);
 
     let unrelated_user = coordinator
         .acquire_enqueue(EnqueueRequest {
@@ -270,7 +270,7 @@ fn manual_or_leader_add_during_run_inherits_run_causality() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("lead batch must be claimed");
     };
-    coordinator.mark_started(&batch, "turn-lead");
+    coordinator.mark_started(&batch, "turn-lead", None);
 
     let manual = coordinator
         .acquire_enqueue(EnqueueRequest {
@@ -421,7 +421,7 @@ fn system_initiated_inherits_callers_running_run() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("caller batch must be claimable");
     };
-    coordinator.mark_started(&batch, "turn-lead");
+    coordinator.mark_started(&batch, "turn-lead", None);
 
     let inherited = acquire_system(
         &coordinator,

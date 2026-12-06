@@ -6593,6 +6593,55 @@ async fn lead_send_agent_message_without_active_run_opens_system_lifecycle_run()
 }
 
 #[tokio::test]
+async fn lead_delegation_is_persisted_in_the_sending_and_receiving_chats() {
+    let (svc, _, conv_repo) = setup_with_factory_and_metadata_and_conversation_repo(
+        success_factory(),
+        Arc::new(StubAgentMetadataRepo::empty()),
+    );
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                name: "T".into(),
+                agents: two_agent_input(),
+                workspace: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.ensure_session("user1", &created.id).await.unwrap();
+    let lead = &created.assistants[0];
+    let worker = &created.assistants[1];
+
+    svc.send_agent_message_from_agent(
+        &created.id,
+        &lead.slot_id,
+        &worker.slot_id,
+        "Check the test output",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let lead_rows = conv_repo.messages_for(&lead.conversation_id);
+    assert_eq!(
+        lead_rows.iter().filter(|row| row.content.contains("Sent to")).count(),
+        1
+    );
+    assert!(
+        lead_rows
+            .iter()
+            .any(|row| row.content.contains("Check the test output"))
+    );
+    assert!(
+        conv_repo
+            .messages_for(&worker.conversation_id)
+            .iter()
+            .any(|row| row.content.contains("Check the test output"))
+    );
+}
+
+#[tokio::test]
 async fn lead_shutdown_agent_without_active_run_opens_system_lifecycle_run() {
     let svc = setup();
     let created = svc

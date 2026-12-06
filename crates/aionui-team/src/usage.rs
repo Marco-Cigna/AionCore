@@ -127,6 +127,7 @@ pub fn summarize_team_usage(
     let mut member_accs: BTreeMap<String, (AggregateAcc, Option<u64>, Option<u64>, String)> = BTreeMap::new();
     let mut task_accs: BTreeMap<String, AggregateAcc> = BTreeMap::new();
 
+    let mut latest_by_task = BTreeMap::new();
     for rec in &records {
         totals.record(rec);
         let entry = member_accs
@@ -142,6 +143,11 @@ pub fn summarize_team_usage(
         }
         if let Some(ref task_id) = rec.task_id {
             task_accs.entry(task_id.clone()).or_default().record(rec);
+            latest_by_task
+                .entry(task_id.clone())
+                .or_insert_with(BTreeMap::new)
+                .entry(rec.slot_id.clone())
+                .or_insert_with(|| rec.clone());
         }
     }
 
@@ -185,6 +191,11 @@ pub fn summarize_team_usage(
     let by_task = task_accs
         .into_iter()
         .map(|(task_id, acc)| TeamTaskUsageSummary {
+            latest_turn_by_slot: latest_by_task
+                .remove(&task_id)
+                .unwrap_or_default()
+                .into_values()
+                .collect(),
             task_id,
             totals: acc.finish(),
         })

@@ -417,6 +417,8 @@ pub struct TeamSlotWorkPayload {
     pub queued_foreground_count: usize,
     pub queued_background_count: usize,
     pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task_id: Option<String>,
     pub active_turn_started_at_ms: Option<TimestampMs>,
     pub active_turn_elapsed_ms: Option<u64>,
     pub active_turn_slow: Option<bool>,
@@ -1099,6 +1101,8 @@ pub struct TeamMemberUsageSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamTaskUsageSummary {
     pub task_id: String,
+    #[serde(default)]
+    pub latest_turn_by_slot: Vec<TeamTurnUsageRecord>,
     pub totals: TeamUsageAggregate,
 }
 
@@ -1267,6 +1271,9 @@ pub struct TeamMailboxMessageResponse {
 /// needed by the v1 activity view).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamTaskResponse {
+    /// Unresolved dependencies, including dependencies outside the requested page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_dependencies: Option<std::collections::BTreeMap<String, String>>,
     pub id: String,
     pub team_id: String,
     pub subject: String,
@@ -2287,6 +2294,7 @@ mod tests {
             queued_foreground_count: 2,
             queued_background_count: 1,
             active_turn_id: Some("turn-1".into()),
+            active_task_id: None,
             active_turn_started_at_ms: Some(10),
             active_turn_elapsed_ms: Some(25),
             active_turn_slow: Some(false),
@@ -2513,6 +2521,7 @@ mod tests {
     #[test]
     fn team_task_response_field_names_and_roundtrip_no_metadata() {
         let resp = TeamTaskResponse {
+            unresolved_dependencies: None,
             id: "tk1".into(),
             team_id: "t1".into(),
             subject: "Build".into(),
@@ -2563,6 +2572,7 @@ mod tests {
         let payload = TeamTaskChangedPayload {
             team_id: "t1".into(),
             task: TeamTaskResponse {
+                unresolved_dependencies: None,
                 id: "tk1".into(),
                 team_id: "t1".into(),
                 subject: "Build".into(),

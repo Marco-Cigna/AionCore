@@ -564,8 +564,30 @@ impl TeamSessionService {
         let rows = self.repo.list_tasks(user_id, team_id).await?;
         let mut tasks: Vec<TeamTask> = rows.iter().filter_map(|r| TeamTask::from_row(r).ok()).collect();
         tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
-        tasks.truncate(clamped as usize);
-        let responses: Vec<TeamTaskResponse> = tasks.iter().map(task_to_response).collect();
+        let status_by_id: std::collections::HashMap<_, _> =
+            tasks.iter().map(|task| (task.id.as_str(), task.status)).collect();
+        let responses: Vec<TeamTaskResponse> = tasks
+            .iter()
+            .take(clamped as usize)
+            .map(|task| {
+                let mut response = task_to_response(task);
+                response.unresolved_dependencies = Some(
+                    task.blocked_by
+                        .iter()
+                        .filter_map(|id| {
+                            let status = match status_by_id.get(id.as_str()) {
+                                Some(crate::types::TaskStatus::Completed) => return None,
+                                Some(crate::types::TaskStatus::Deleted) => "deleted",
+                                Some(_) => "open",
+                                None => "missing",
+                            };
+                            Some((id.clone(), status.to_owned()))
+                        })
+                        .collect(),
+                );
+                response
+            })
+            .collect();
         info!(kind = "team", team_id, count = responses.len(), "team tasks listed");
         Ok(responses)
     }
@@ -2382,6 +2404,37 @@ impl TeamSessionService {
         })
     }
 
+    pub(crate) async fn project_lead_task_activity(
+        &self,
+        team_id: &str,
+        caller_slot_id: &str,
+        task: &TeamTask,
+        action: &str,
+    ) {
+        let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) else {
+            return;
+        };
+        let Ok(caller) = session.scheduler().get_agent(caller_slot_id).await else {
+            return;
+        };
+        if caller.role != TeammateRole::Lead {
+            return;
+        }
+        session
+            .project_team_system_message(
+                caller_slot_id,
+                &caller.conversation_id,
+                &format!("task:{action}:{}:{}", task.id, task.updated_at),
+                &format!(
+                    "{action} task {} ({})
+
+{}",
+                    task.id, task.status, task.subject
+                ),
+            )
+            .await;
+    }
+
     pub fn get_session_scheduler(&self, team_id: &str) -> Option<Arc<crate::scheduler::TeammateManager>> {
         self.sessions.get(team_id).map(|e| e.session.scheduler().clone())
     }
@@ -4010,8 +4063,28 @@ impl TeamSessionService {
             .map(|lock| lock.resource)
             .collect();
 
-        let assignments =
-            crate::dispatcher::select_ready_dispatch_assignments(&tasks, &agents, &settings, &active_locks);
+        let suspended_slots = session
+            .work_coordinator()
+            .snapshot()
+            .slots
+            .into_iter()
+            .filter(|slot| {
+                slot.active_batch.is_none()
+                    && (slot.state == crate::work_coordinator::SlotPhase::Paused
+                        || matches!(
+                            slot.runtime_constraint,
+                            crate::work_coordinator::RuntimeConstraint::Failed { .. }
+                        ))
+            })
+            .map(|slot| slot.slot_id)
+            .collect();
+        let assignments = crate::dispatcher::select_ready_dispatch_assignments_with_suspended_slots(
+            &tasks,
+            &agents,
+            &settings,
+            &active_locks,
+            &suspended_slots,
+        );
         if assignments.is_empty() {
             return Ok(0);
         }

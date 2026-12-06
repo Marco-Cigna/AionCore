@@ -152,6 +152,7 @@ impl SlotWorkCoordinator {
             queued_background_count: slot.directed.len() + slot.control.len() + slot.background.len(),
             active_batch,
             active_turn_id,
+            active_task_id: slot.active.as_ref().and_then(|active| active.task_id.clone()),
             active_turn_started_at_ms,
             runtime_constraint: slot.runtime_constraint.clone(),
             team_run_id,

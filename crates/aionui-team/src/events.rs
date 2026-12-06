@@ -457,6 +457,7 @@ mod tests {
                 queued_foreground_count: 0,
                 queued_background_count: 0,
                 active_turn_id: None,
+                active_task_id: None,
                 active_turn_started_at_ms: None,
                 active_turn_elapsed_ms: None,
                 active_turn_slow: None,
@@ -493,6 +494,7 @@ mod tests {
                 queued_foreground_count: 0,
                 queued_background_count: 0,
                 active_turn_id: Some("turn-1".into()),
+                active_task_id: None,
                 active_turn_started_at_ms: Some(1),
                 active_turn_elapsed_ms: Some(2),
                 active_turn_slow: Some(false),
@@ -512,6 +514,7 @@ mod tests {
         let (emitter, bc) = make_emitter();
         emitter.broadcast_task_changed(
             TeamTaskResponse {
+                unresolved_dependencies: None,
                 id: "tk1".into(),
                 team_id: "team-1".into(),
                 subject: "Build".into(),

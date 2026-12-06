@@ -74,6 +74,35 @@ fn resolve_current_model_efforts(models: &[aionui_session::ModelInfo], current_m
     union
 }
 
+fn reasoning_effort_option(
+    models: &[ModelInfo],
+    current_model: Option<&str>,
+    current_effort: Option<String>,
+) -> Option<aionui_api_types::AcpConfigOptionDto> {
+    let efforts = resolve_current_model_efforts(models, current_model);
+    if efforts.is_empty() {
+        return None;
+    }
+    Some(aionui_api_types::AcpConfigOptionDto {
+        id: "reasoning_effort".into(),
+        name: Some("Thinking".into()),
+        label: None,
+        description: None,
+        category: Some("thought_level".into()),
+        option_type: "select".into(),
+        current_value: current_effort.filter(|value| efforts.contains(value)),
+        options: efforts
+            .into_iter()
+            .map(|value| aionui_api_types::AcpConfigSelectOptionDto {
+                name: Some(value.clone()),
+                value,
+                label: None,
+                description: None,
+            })
+            .collect(),
+    })
+}
+
 /// Shared, cheaply-cloneable runtime state for a session task: the broadcast sender
 /// the translator writes and `subscribe()` reads, plus liveness bookkeeping.
 struct SessionRuntime {
@@ -191,6 +220,18 @@ impl SessionRuntime {
             *g = Some((modes, models));
         }
     }
+    fn merge_catalog_update(&self, modes: &[ModeInfo], models: &[ModelInfo]) -> (Vec<ModeInfo>, Vec<ModelInfo>) {
+        let mut catalog = self.last_catalog.lock().unwrap_or_else(|error| error.into_inner());
+        let (known_modes, known_models) = catalog.get_or_insert_with(Default::default);
+        if !modes.is_empty() {
+            *known_modes = modes.to_vec();
+        }
+        if !models.is_empty() {
+            *known_models = models.to_vec();
+        }
+        (known_modes.clone(), known_models.clone())
+    }
+
     fn last_catalog(&self) -> Option<(Vec<ModeInfo>, Vec<ModelInfo>)> {
         self.last_catalog.lock().ok().and_then(|g| g.clone())
     }
@@ -241,6 +282,7 @@ struct CatalogPreload {
     current_model: Option<String>,
     available_modes: Vec<aionui_session::ModeInfo>,
     current_mode: Option<String>,
+    restored_effort: Option<String>,
 }
 
 /// Per-model reasoning efforts out of the persisted `available_models` column.
@@ -270,9 +312,8 @@ impl CatalogPreload {
     /// `extract_models_from_value` / `extract_modes_from_value` (the same
     /// multi-shape parser that accepts both the `{available_models:[{id,label}]}`
     /// column shape `spawn_catalog_writeback` persists AND a live-claude handshake),
-    /// so the two paths stay byte-compatible. `reasoning_efforts` is intentionally
-    /// dropped: the handshake catalog does not carry per-model efforts, and the
-    /// getters this feeds do not surface efforts.
+    /// so the two paths stay byte-compatible. Per-model efforts are read from the
+    /// original JSON because the ACP model-state parser does not represent them.
     fn from_handshake(handshake: &aionui_api_types::AgentHandshake) -> Self {
         use crate::manager::acp::config_option_catalog::{extract_models_from_value, extract_modes_from_value};
         let (available_models, current_model) = handshake
@@ -323,6 +364,7 @@ impl CatalogPreload {
             current_model,
             available_modes,
             current_mode,
+            restored_effort: None,
         }
     }
 }
@@ -484,6 +526,7 @@ impl SessionAgentTask {
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
     ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let restored_effort = catalog_preload.restored_effort.clone();
         let runtime = Arc::new(SessionRuntime {
             tx,
             last_activity_ms: AtomicI64::new(now_ms()),
@@ -492,7 +535,7 @@ impl SessionAgentTask {
             session_id: std::sync::Mutex::new(None),
             mode_override: std::sync::Mutex::new(None),
             model_override: std::sync::Mutex::new(None),
-            effort_override: std::sync::Mutex::new(None),
+            effort_override: std::sync::Mutex::new(restored_effort),
             last_catalog: std::sync::Mutex::new(None),
             caps_fallback: std::sync::Mutex::new(CapsFallback::default()),
         });
@@ -1054,35 +1097,15 @@ impl SessionAgentTask {
                     .collect(),
             });
         }
-        // Reasoning-effort ("thought level") axis — the direct-CLI analogue of the ACP
-        // path's `thought_level` config option (category-keyed so AionUi's
-        // `deriveSelectOption(..., 'thought_level', ['reasoning_effort'])` lights the
-        // picker's effort group). Only claude advertises per-model `supportedEffortLevels`;
-        // the option is emitted only when the resolved current model actually offers
-        // efforts. `current_value` prefers the optimistic override (claude emits no echo
-        // for effort) then the backend's synchronously-seeded `current_effort`.
-        let caps = self.backend.capabilities();
-        let efforts = resolve_current_model_efforts(&models, effective_model.as_deref());
-        if !efforts.is_empty() {
-            config_options.push(aionui_api_types::AcpConfigOptionDto {
-                id: "reasoning_effort".into(),
-                name: Some("Thinking".into()),
-                label: None,
-                description: None,
-                category: Some("thought_level".into()),
-                option_type: "select".into(),
-                current_value: self.runtime.effort_override().or(caps.current_effort),
-                options: efforts
-                    .iter()
-                    .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
-                        value: e.clone(),
-                        name: Some(e.clone()),
-                        label: None,
-                        description: None,
-                    })
-                    .collect(),
-            });
-        }
+        let current_effort = self
+            .runtime
+            .effort_override()
+            .or_else(|| self.runtime.caps_fallback().effort);
+        config_options.extend(reasoning_effort_option(
+            &models,
+            effective_model.as_deref(),
+            current_effort,
+        ));
         Ok(aionui_api_types::GetConfigOptionsResponse { config_options })
     }
 
@@ -2137,7 +2160,7 @@ pub async fn build_session_instance(
     // is discovered) and drops it if unsupported — the same clear_invalid_desired_*
     // semantics as the codex model/mode reconcile. Best-effort: a dispatch failure must
     // not fail the open (the session is usable; only the persisted effort is lost).
-    if let Some(effort) = persisted_effort {
+    let restored_effort = if let Some(effort) = persisted_effort {
         if let Err(e) = backend
             .dispatch(Command::SetConfigOption {
                 option_id: EFFORT_CONFIG_KEY.to_owned(),
@@ -2146,10 +2169,14 @@ pub async fn build_session_instance(
             .await
         {
             tracing::warn!(conv_id = %conversation_id, effort = %effort, error = %e, "session-port: re-applying persisted effort failed (session usable, effort not restored)");
+            None
         } else {
             tracing::info!(conv_id = %conversation_id, effort = %effort, "session-port: re-applied persisted reasoning effort after open");
+            Some(effort)
         }
-    }
+    } else {
+        None
+    };
 
     // GAP #7 (G5): project the backend's discovered catalog back into agent_metadata
     // so the cold-start picker stays fresh. Best-effort, detached, off the open path.
@@ -2164,14 +2191,17 @@ pub async fn build_session_instance(
         backend: if backend_label == "claude" { "claude" } else { "codex" },
     });
 
-    let task = SessionAgentTask::new_with_preload(
+    let task = SessionAgentTask::build(
         AgentType::Acp,
         conversation_id,
         user_id,
         workspace,
         backend,
         acp_session_repo,
-        &metadata.handshake,
+        CatalogPreload {
+            restored_effort,
+            ..CatalogPreload::from_handshake(&metadata.handshake)
+        },
         prompt_dump,
         // Lets the pump push a usage frame that arrives after the turn's relay has
         // already stopped listening — the claude case (usage rides `result`).
@@ -2676,33 +2706,13 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
                 .collect(),
         });
     }
-    // Reasoning-effort axis (claude per-model `supportedEffortLevels`). Re-emitted here
-    // too — otherwise a push would wipe the effort option that `get_config_options`
-    // (REST) surfaced. The pump has no backend Arc, so the current model is resolved
-    // from the pushed catalog and the highlight comes from the runtime's optimistic
-    // effort override (claude emits no effort echo). Emitted only when the current model
-    // advertises efforts (union fallback when the current model is unknown).
-    let efforts = resolve_current_model_efforts(models, runtime.model_override().as_deref());
-    if !efforts.is_empty() {
-        config_options.push(aionui_api_types::AcpConfigOptionDto {
-            id: "reasoning_effort".into(),
-            name: Some("Thinking".into()),
-            label: None,
-            description: None,
-            category: Some("thought_level".into()),
-            option_type: "select".into(),
-            current_value: runtime.effort_override().or_else(|| fallback.effort.clone()),
-            options: efforts
-                .iter()
-                .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
-                    value: e.clone(),
-                    name: Some(e.clone()),
-                    label: None,
-                    description: None,
-                })
-                .collect(),
-        });
-    }
+    let effective_model = runtime.model_override().or(fallback.model);
+    let current_effort = runtime.effort_override().or(fallback.effort);
+    config_options.extend(reasoning_effort_option(
+        models,
+        effective_model.as_deref(),
+        current_effort,
+    ));
     // No categories → nothing to re-project; a spurious empty-snapshot frame would only
     // clobber the frontend's picker.
     if !config_options.is_empty()
@@ -2979,8 +2989,10 @@ fn spawn_event_pump(
             {
                 // Retain the raw catalog so a later `ConfigChanged` can re-project the
                 // WHOLE snapshot (the pump cannot rebuild it — it holds no backend Arc).
-                runtime.set_last_catalog(modes.clone(), models.clone());
-                emit_config_options_snapshot(modes, models, &runtime);
+                // Codex can announce permission profiles before the model list. Keep the
+                // preloaded model axis in that partial event so it cannot erase effort.
+                let (modes, models) = runtime.merge_catalog_update(modes, models);
+                emit_config_options_snapshot(&modes, &models, &runtime);
                 // Slash-command catalog. claude advertises its command list in the
                 // async `initialize` response — the same late-catalog timing that
                 // strands the model/mode picker — and the frontend's mount-time REST
@@ -7593,6 +7605,113 @@ mod pump_tests {
             model_values,
             vec!["default", "opus"],
             "the parsed model ids ride the frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_reconnect_preserves_reasoning_through_partial_catalog_and_model_switch() {
+        let model = |id: &str, efforts: &[&str]| ModelInfo {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            reasoning_efforts: efforts.iter().map(|value| (*value).into()).collect(),
+        };
+        let preload = CatalogPreload {
+            available_models: vec![model("codex-model", &["low", "high"])],
+            current_model: Some("codex-model".into()),
+            restored_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(GatedScriptBackend {
+            gate: gate.clone(),
+            caps: Capabilities::default(),
+            script: vec![
+                env(SessionEvent::CatalogUpdated {
+                    modes: vec![ModeInfo {
+                        id: "auto".into(),
+                        name: "Workspace".into(),
+                        description: None,
+                    }],
+                    models: vec![],
+                    slash_commands: vec![],
+                }),
+                env(SessionEvent::CatalogUpdated {
+                    modes: vec![],
+                    models: vec![
+                        model("codex-model", &["low", "high"]),
+                        model("codex-small", &["medium"]),
+                        model("no-effort-model", &[]),
+                    ],
+                    slash_commands: vec![],
+                }),
+                env(SessionEvent::ConfigChanged {
+                    mode: None,
+                    model: Some("codex-small".into()),
+                }),
+                env(SessionEvent::ConfigChanged {
+                    mode: None,
+                    model: Some("no-effort-model".into()),
+                }),
+            ],
+        });
+        let task = SessionAgentTask::build(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            preload,
+            None,
+            None,
+        );
+        let options = task.get_config_options().await.unwrap().config_options;
+        let effort = options.iter().find(|option| option.id == "reasoning_effort").unwrap();
+        assert_eq!(effort.current_value.as_deref(), Some("high"));
+
+        let mut rx = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+        gate.notify_one();
+        let projected = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut projected = Vec::new();
+            while projected.len() < 4 {
+                if let AgentStreamEvent::AcpConfigOption(value) = rx.recv().await.unwrap() {
+                    projected
+                        .push(serde_json::from_value::<aionui_api_types::GetConfigOptionsResponse>(value).unwrap());
+                }
+            }
+            projected
+        })
+        .await
+        .unwrap();
+        for snapshot in &projected[..2] {
+            let effort = snapshot
+                .config_options
+                .iter()
+                .find(|option| option.id == "reasoning_effort")
+                .unwrap();
+            assert_eq!(effort.current_value.as_deref(), Some("high"));
+            assert!(snapshot.config_options.iter().any(|option| option.id == "mode"));
+        }
+        let effort = projected[2]
+            .config_options
+            .iter()
+            .find(|option| option.id == "reasoning_effort")
+            .unwrap();
+        assert_eq!(effort.current_value, None);
+        assert_eq!(
+            effort
+                .options
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["medium"]
+        );
+        assert!(
+            projected[3]
+                .config_options
+                .iter()
+                .all(|option| option.id != "reasoning_effort")
         );
     }
 

@@ -46,6 +46,7 @@ pub fn mailbox_row_to_response(row: &MailboxMessageRow) -> TeamMailboxMessageRes
 /// `metadata` is intentionally dropped (not exposed by the v1 activity view).
 pub fn task_to_response(task: &TeamTask) -> TeamTaskResponse {
     TeamTaskResponse {
+        unresolved_dependencies: None,
         id: task.id.clone(),
         team_id: task.team_id.clone(),
         subject: task.subject.clone(),

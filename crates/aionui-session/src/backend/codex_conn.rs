@@ -964,6 +964,7 @@ enum DiscoveryKind {
 #[derive(Default, Clone)]
 struct Discovered {
     models: Vec<crate::capability::ModelInfo>,
+    current_effort: Option<String>,
     /// For codex this holds the fixed permission-tier mode enum mapped from
     /// `permissionProfile/list` (feature 012), NOT collaborationMode.
     modes: Vec<crate::capability::ModeInfo>,
@@ -1951,6 +1952,15 @@ async fn reader_task(
                                 );
                                 *resume_poison.lock().await = Some(format!("codex thread/fork failed: {msg}"));
                                 continue;
+                            }
+                            // Start/resume/fork replies report the thread's own default
+                            // effort even when the user has never changed it in AionUi.
+                            if let Some(result) = frame.get("result")
+                                && result.get("thread").is_some()
+                                && let Some(effort) = result.get("reasoningEffort")
+                            {
+                                discovered.lock().unwrap_or_else(|e| e.into_inner()).current_effort =
+                                    effort.as_str().map(str::to_owned);
                             }
                             let pending_send = pending_sends.lock().await.remove(&rid);
                             if let Some(send) = pending_send {
@@ -4575,6 +4585,7 @@ impl SessionBackend for CodexSessionBackend {
         if !disc.models.is_empty() {
             caps.available_models = disc.models.clone();
         }
+        caps.current_effort = disc.current_effort.clone();
         if !disc.modes.is_empty() {
             caps.available_modes = disc.modes.clone();
         }
@@ -8298,6 +8309,21 @@ mod tests {
             !written.contains(r#""method":"collaborationMode/list""#),
             "feature 012: handshake must NOT send collaborationMode/list, got: {written}"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_thread_response_exposes_the_effective_reasoning_default() {
+        let reply = r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"temporary-thread"},"model":"gpt-6.2-sol","reasoningEffort":"xhigh"}}"#;
+        let fake = FakeAgentIo::never_exits(format!("{reply}\n").into_bytes());
+        let backend = CodexSessionBackend::build_with_io("codex-effort-default", Box::new(fake)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while backend.capabilities().current_effort.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(backend.capabilities().current_effort.as_deref(), Some("xhigh"));
     }
 
     #[tokio::test]

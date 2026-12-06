@@ -1241,6 +1241,10 @@ async fn exec_task_create(
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
 
     scheduler.record_task_updated(caller_slot_id).await;
+    if let Some(svc) = service.upgrade() {
+        svc.project_lead_task_activity(team_id, caller_slot_id, &task, "Created")
+            .await;
+    }
 
     // Assigning a task to a teammate notifies and wakes it (gated: skips blocked
     // tasks, which wake later via the upstream-completion unblock path).
@@ -1296,6 +1300,10 @@ async fn exec_task_update(
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
 
     scheduler.record_task_updated(caller_slot_id).await;
+    if let Some(svc) = service.upgrade() {
+        svc.project_lead_task_activity(team_id, caller_slot_id, &task, "Updated")
+            .await;
+    }
 
     // A (re)assignment to a teammate notifies the new owner.
     if reassigned {
@@ -1974,6 +1982,7 @@ mod tests {
                 queued_foreground_count: 0,
                 queued_background_count: 1,
                 active_turn_id: None,
+                active_task_id: None,
                 active_turn_started_at_ms: None,
                 active_turn_elapsed_ms: None,
                 active_turn_slow: None,

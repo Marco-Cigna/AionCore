@@ -27,6 +27,23 @@ pub(crate) enum WorkSource {
 }
 
 impl WorkSource {
+    /// Why a background turn started, as displayed in the Lead conversation.
+    pub(crate) fn lead_activity_label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::McpSendMessage => "Lead woke to read team messages.",
+            Self::McpShutdownRequest => "Lead woke for a shutdown request.",
+            Self::SpawnWelcome => "Lead woke to initialize the team.",
+            Self::TeamMembershipChanged => "Lead woke for a team membership change.",
+            Self::SpawnAttachFailure => "Lead woke after a worker could not start.",
+            Self::DeliveryFailureNotification => "Lead woke after a worker exhausted delivery retries.",
+            Self::IdleNotification => "Lead woke after workers settled.",
+            Self::InterruptedNotification => "Lead woke after a worker was interrupted.",
+            Self::ShutdownRejected => "Lead woke after a shutdown was declined.",
+            Self::RecoveryDrain => "Lead woke to recover queued work.",
+            Self::UserMessage | Self::UserCommand | Self::UserIntervention | Self::LeadIntervention => return None,
+        })
+    }
+
     pub(crate) fn priority(self) -> WorkPriority {
         match self {
             Self::UserMessage | Self::UserCommand | Self::UserIntervention | Self::LeadIntervention => {

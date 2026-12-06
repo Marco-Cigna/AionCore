@@ -225,6 +225,18 @@ async fn execute_and_finalize(
     let agent_backend = input.agent_backend.clone();
     let agent_model = input.agent_model.clone();
     let active_task_id = input.active_task_id.clone();
+    let started_task_id = active_task_id.clone();
+    let is_lead = agent_role == crate::types::TeammateRole::Lead;
+    if is_lead && let Some(label) = batch.primary_work_source.lead_activity_label() {
+        ctx.session
+            .project_team_system_message(
+                &ctx.slot_id,
+                &input.conversation_id,
+                &format!("wake:{}", batch.batch_id),
+                label,
+            )
+            .await;
+    }
 
     // Phase 2.1: task-scoped sessions — when a non-Lead worker switches to a
     // different task_id (or backend/model), reset its backend context anchor
@@ -282,9 +294,10 @@ async fn execute_and_finalize(
         let batch = callback_batch.clone();
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
+        let started_task_id = started_task_id.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
-            match coordinator.mark_started(&batch, &started.turn_id) {
+            match coordinator.mark_started(&batch, &started.turn_id, started_task_id.as_deref()) {
                 StartCommitResult::Accepted => {
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
@@ -391,6 +404,16 @@ async fn execute_and_finalize(
                 "agent turn start failed"
             );
             let error_summary = error.to_string();
+            if is_lead {
+                ctx.session
+                    .project_team_system_message(
+                        &ctx.slot_id,
+                        &input.conversation_id,
+                        &format!("failure:{}", batch.batch_id),
+                        "The Lead could not start this turn.",
+                    )
+                    .await;
+            }
             ctx.session.clear_wake_board_snapshot(&ctx.slot_id);
             ctx.session
                 .record_turn_usage(
@@ -438,6 +461,22 @@ async fn execute_and_finalize(
             finished_at,
         )
         .await;
+
+    if is_lead && usage_status != "completed" {
+        let outcome_label = if is_cancelled {
+            "The Lead turn was interrupted."
+        } else {
+            "The Lead turn failed."
+        };
+        ctx.session
+            .project_team_system_message(
+                &ctx.slot_id,
+                &outcome.conversation_id,
+                &format!("outcome:{}", batch.batch_id),
+                outcome_label,
+            )
+            .await;
+    }
 
     let mut should_finalize_idle = true;
     let (terminal_status, terminal_team_run_ids) = if is_cancelled {

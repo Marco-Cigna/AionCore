@@ -987,7 +987,7 @@ impl TeamSession {
                 from_slot_id: from_slot_id.to_owned(),
                 from_name: from_agent.name,
                 sender_backend: Some(from_agent.backend),
-                sender_conversation_id: Some(from_agent.conversation_id),
+                sender_conversation_id: Some(from_agent.conversation_id.clone()),
             },
             content: content.to_owned(),
             files: files.unwrap_or_default(),
@@ -1009,8 +1009,24 @@ impl TeamSession {
             );
         }
 
-        let commit = self.commit_persisted_enqueue(&lease, mailbox_message.id).await?;
+        let commit = self
+            .commit_persisted_enqueue(&lease, mailbox_message.id.clone())
+            .await?;
         self.event_loops.notify(to_slot_id);
+        if from_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
+            self.project_team_system_message(
+                from_slot_id,
+                &from_agent.conversation_id,
+                &format!("outgoing:{}", mailbox_message.id),
+                &format!(
+                    "Sent to {}
+
+{content}",
+                    to_agent.name
+                ),
+            )
+            .await;
+        }
         Ok(AgentMessageQueueResult {
             team_run_id: commit.team_run_id,
             target: TeamRunManager::slot_payload(&commit.slot),
@@ -1580,7 +1596,7 @@ impl TeamSession {
         Ok(())
     }
 
-    async fn project_team_system_message(
+    pub(crate) async fn project_team_system_message(
         &self,
         slot_id: &str,
         conversation_id: &str,
@@ -4561,7 +4577,7 @@ mod tests {
         let new_coordinator = SlotWorkCoordinator::new("t1".into(), "new-generation".into(), new_runs);
         new_coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
         assert_eq!(
-            new_coordinator.mark_started(&old_batch, "turn-old"),
+            new_coordinator.mark_started(&old_batch, "turn-old", None),
             crate::work_coordinator::StartCommitResult::StaleOwner
         );
         assert!(new_coordinator.slot_snapshot("lead-1").unwrap().active_batch.is_none());
