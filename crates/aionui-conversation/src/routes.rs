@@ -124,6 +124,7 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/conversations/{id}/messages", get(list_msg).post(send_msg))
         // MUST precede the `{messageId}` wildcard below: registered after it,
         // "latest" would be captured as a message id and 404.
+        .route("/api/conversations/{id}/message-anchors", get(message_anchors))
         .route("/api/conversations/{id}/messages/latest", get(latest_msg))
         .route("/api/conversations/{id}/messages/{messageId}", get(get_msg))
         .route("/api/conversations/{id}/artifacts", get(list_artifacts))
@@ -272,6 +273,15 @@ struct MessagePathParams {
 #[derive(serde::Deserialize)]
 struct LatestMessageQuery {
     r#type: String,
+}
+
+async fn message_anchors(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Vec<aionui_db::MessageAnchorPreview>>>, ApiError> {
+    let result = state.service.message_anchors(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(result)))
 }
 
 async fn latest_msg(

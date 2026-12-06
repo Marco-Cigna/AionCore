@@ -19,6 +19,7 @@ pub struct ConversationRuntimeStateService {
 #[derive(Debug, Default)]
 struct ConversationRuntimeState {
     active_turns: HashMap<String, String>,
+    observed_models: HashMap<String, String>,
     deleting_conversations: HashSet<String>,
     cancelling_conversations: HashSet<String>,
     restarting_conversations: HashSet<String>,
@@ -62,6 +63,28 @@ pub enum RuntimeLifecycleState {
 }
 
 impl ConversationRuntimeStateService {
+    pub(crate) fn seed_model(&self, conversation_id: &str, model: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .observed_models
+                .entry(conversation_id.into())
+                .or_insert_with(|| model.into());
+        }
+    }
+
+    /// A runtime's initial snapshot establishes the baseline. Explicit selections may announce
+    /// the first value, and an echo of an already recorded change is a no-op.
+    pub(crate) fn model_changed(&self, conversation_id: &str, model: &str, explicit: bool) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        let previous = state.observed_models.get(conversation_id);
+        if previous.is_some_and(|value| value == model) {
+            return false;
+        }
+        let announce = explicit || previous.is_some();
+        state.observed_models.insert(conversation_id.into(), model.into());
+        announce
+    }
+
     pub fn try_claim_turn(
         self: &Arc<Self>,
         conversation_id: &str,
@@ -413,6 +436,7 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
+                state.observed_models.remove(conversation_id);
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
                 let had_restarting = state.restarting_conversations.remove(conversation_id);

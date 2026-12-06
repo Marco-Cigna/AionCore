@@ -164,12 +164,8 @@ impl ConversationService {
                 reason: "effort must not be empty".into(),
             });
         }
-        self.update_extra(
-            user_id,
-            conversation_id,
-            serde_json::json!({ "thought_level": effort }),
-        )
-        .await?;
+        self.update_extra(user_id, conversation_id, serde_json::json!({ "thought_level": effort }))
+            .await?;
 
         let runtime_state = self
             .acp_session_repo()
@@ -231,6 +227,19 @@ impl ConversationService {
             });
         }
         let agent = self.task(conversation_id)?;
+        let previous_option = agent.get_config_options().await.ok().and_then(|snapshot| {
+            snapshot
+                .config_options
+                .into_iter()
+                .find(|option| option.id == option_id)
+        });
+        if let Some(previous) = previous_option
+            .as_ref()
+            .filter(|o| o.category.as_deref() == Some("model") || o.id == "model")
+            .and_then(|o| o.current_value.as_deref())
+        {
+            self.runtime_state().seed_model(conversation_id, previous);
+        }
         let response = match agent.set_config_option(option_id, &req.value).await {
             Ok(response) => response,
             Err(err @ AgentError::Acp(AcpError::NotConnected)) => {
@@ -269,7 +278,26 @@ impl ConversationService {
                 .as_ref()
                 .and_then(|options| options.iter().find(|option| option.id == option_id))
                 .and_then(|option| option.category.as_deref())
+                .or_else(|| previous_option.as_ref().and_then(|option| option.category.as_deref()))
                 .unwrap_or(option_id);
+            let pending = response.confirmation == ConfigOptionConfirmation::PendingNextTurn;
+            if category == "model"
+                && previous_option
+                    .as_ref()
+                    .and_then(|option| option.current_value.as_deref())
+                    != Some(req.value.as_str())
+                && (pending || self.runtime_state().model_changed(conversation_id, &req.value, true))
+            {
+                crate::message_persistence::record_model_change(
+                    self.conversation_repo().as_ref(),
+                    self.broadcaster().as_ref(),
+                    user_id,
+                    conversation_id,
+                    &req.value,
+                    pending,
+                )
+                .await;
+            }
             let updates = match category {
                 "model" => Some(AssistantRuntimePreferenceUpdate {
                     model: Some(req.value.as_str()),

@@ -41,7 +41,7 @@ use crate::events::{
 use crate::member_runtime::{
     AttachLease, AttachOutcome, AttachWaiter, BeginRemove, MemberRuntimeFailure, MemberRuntimeSnapshot, ReserveAttach,
 };
-use crate::message_projection::TeamProjectionMessageStore;
+use crate::message_projection::{TeamMessageProjection, TeamProjectionMessageStore, TeamProjectionRequest};
 use crate::ports::{
     AgentTurnCancellationPort, AgentTurnExecutionPort, NativeSlashCommandPort, NoopNativeSlashCommandPort,
     TeamAssistantCatalogPort, TeamToolCapabilityPort, UnknownTeamToolCapabilityPort,
@@ -1463,6 +1463,10 @@ impl TeamSessionService {
         if let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) {
             session.update_agent_model(slot_id, model).await?;
         }
+        if trigger == ModelPersistTrigger::ExplicitRequest && target.model != model {
+            self.project_model_notice(user_id, team_id, &target, format!("Model preference set to {model}"))
+                .await;
+        }
         info!(
             team_id,
             slot_id,
@@ -1472,6 +1476,23 @@ impl TeamSessionService {
             "team agent model preference persisted"
         );
         Ok(())
+    }
+
+    async fn project_model_notice(&self, user_id: &str, team_id: &str, agent: &TeamAgent, content: String) {
+        let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
+        if let Err(error) = projection
+            .project(TeamProjectionRequest::team_system_visible(
+                user_id,
+                team_id,
+                &agent.slot_id,
+                &agent.conversation_id,
+                content,
+                generate_id(),
+            ))
+            .await
+        {
+            warn!(team_id, slot_id = %agent.slot_id, %error, "Could not record model notice in member chat");
+        }
     }
 
     async fn reconcile_legacy_team_models(
@@ -4585,10 +4606,9 @@ impl TeamSessionService {
             if matches!(runtime_status, TeamContextResetRuntimeStatus::Failed) {
                 divider_message.push_str(" · Lead failed to restart");
             }
-            let _ = sess
-                .project_team_system_divider(&lead_slot_id, divider_message.clone())
-                .await;
         }
+        self.project_model_notice(user_id, team_id, &updated_lead, divider_message.clone())
+            .await;
 
         info!(
             team_id,
@@ -6666,7 +6686,7 @@ mod tests {
     #[tokio::test]
     async fn m4_switch_lead_provider_updates_backend_and_saves_handoff() {
         use crate::service::spawn_support::tests::agent_metadata_row;
-        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
+        let (svc, _repo, _task_manager, conv_repo, broadcaster) =
             crate::test_utils::workspace_harness::setup_with_agent_metadata_rows(vec![agent_metadata_row(
                 "codex",
                 Some("codex-full-auto"),
@@ -6692,6 +6712,12 @@ mod tests {
         assert_eq!(switched.backend, "codex");
         assert_eq!(switched.model, "gpt-5.3-codex");
         assert!(switched.divider_message.contains("codex"));
+        assert!(
+            broadcaster
+                .events_by_name(crate::events::TEAMMATE_MESSAGE_EVENT)
+                .iter()
+                .any(|event| event.data["content"] == switched.divider_message)
+        );
         assert!(std::path::Path::new(&switched.state_path).exists());
 
         let reloaded = svc.get_team("user-test", &created.id).await.unwrap();

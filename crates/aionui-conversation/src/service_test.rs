@@ -5014,6 +5014,82 @@ async fn run_agent_turn_applies_required_runtime_mode_after_stream_subscription(
 }
 
 #[tokio::test]
+async fn confirmed_model_changes_appear_in_history_and_live_chat() {
+    for (confirmation, before, expected) in [
+        (ConfigOptionConfirmation::Observed, "old", Some("MODEL_CHANGED")),
+        (
+            ConfigOptionConfirmation::PendingNextTurn,
+            "old",
+            Some("MODEL_NEXT_TURN"),
+        ),
+        (ConfigOptionConfirmation::CommandAck, "old", None),
+        (ConfigOptionConfirmation::Observed, "new", None),
+    ] {
+        let tasks = Arc::new(MockTaskManager::new());
+        let (svc, broadcaster, repo) = make_service_with_mock_task_manager(tasks.clone());
+        let conv = svc.create("user_1", make_create_req()).await.unwrap();
+        let option = AcpConfigOptionDto {
+            id: "agent_model".into(),
+            name: None,
+            label: None,
+            description: None,
+            category: Some("model".into()),
+            option_type: "select".into(),
+            current_value: Some(before.into()),
+            options: vec![],
+        };
+        let agent = MockAgent::new(&conv.id)
+            .with_config_options(vec![option.clone()])
+            .with_set_config_option_response(SetConfigOptionResponse {
+                confirmation,
+                config_options: Some(vec![AcpConfigOptionDto {
+                    current_value: Some(
+                        if confirmation == ConfigOptionConfirmation::Observed {
+                            "new"
+                        } else {
+                            before
+                        }
+                        .into(),
+                    ),
+                    ..option
+                }]),
+            });
+        tasks.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(agent)));
+        svc.set_config_option(
+            "user_1",
+            &conv.id,
+            "agent_model",
+            SetConfigOptionRequest { value: "new".into() },
+        )
+        .await
+        .unwrap();
+        let events = broadcaster.take_events();
+        let notice = events
+            .iter()
+            .find(|e| e.name == "message.stream" && e.data["type"] == "tips");
+        assert_eq!(notice.and_then(|e| e.data["data"]["code"].as_str()), expected);
+        if let Some(event) = notice {
+            let rows = repo
+                .list_messages_page(
+                    "user_1",
+                    &conv.id,
+                    &aionui_db::MessagePageParams {
+                        limit: 20,
+                        direction: aionui_db::MessagePageDirection::InitialLatest,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                rows.items
+                    .iter()
+                    .any(|row| row.msg_id.as_deref() == event.data["msg_id"].as_str() && row.content.contains("new"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn set_config_option_evicts_task_when_acp_protocol_is_not_connected() {
     let task_mgr = Arc::new(MockTaskManager::new());
     let (svc, _broadcaster, _repo) = make_service_with_mock_task_manager(task_mgr.clone());

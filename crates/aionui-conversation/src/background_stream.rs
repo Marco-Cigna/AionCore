@@ -101,6 +101,32 @@ impl BackgroundStreamWatcher {
         // everything once a turn is open.
     }
 
+    async fn observe_model(&self, event: &AgentStreamEvent) {
+        let model = match event {
+            AgentStreamEvent::AcpModelInfo(info) => info.get("current_model_id"),
+            AgentStreamEvent::AcpConfigOption(info) => info
+                .get("config_options")
+                .unwrap_or(info)
+                .as_array()
+                .and_then(|opts| opts.iter().find(|o| o["category"] == "model" || o["id"] == "model"))
+                .and_then(|opt| opt.get("current_value")),
+            _ => return,
+        };
+        if let Some(model) = model.and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty())
+            && self.runtime_state.model_changed(&self.conversation_id, model, false)
+        {
+            crate::message_persistence::record_model_change(
+                self.repo.as_ref(),
+                self.broadcaster.as_ref(),
+                &self.user_id,
+                &self.conversation_id,
+                model,
+                false,
+            )
+            .await;
+        }
+    }
+
     pub async fn run(self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
         info!(
             conversation_id = %self.conversation_id,
@@ -127,6 +153,7 @@ impl BackgroundStreamWatcher {
                 // Instance torn down (conversation deleted / process replaced).
                 Err(broadcast::error::RecvError::Closed) => break,
             };
+            self.observe_model(&ev).await;
             // Agent session titles are consumed HERE unconditionally — the
             // active-turn gate below must NOT apply:
             // - claude: the generate_session_title reply lands seconds AFTER the
@@ -432,6 +459,7 @@ impl BackgroundStreamWatcher {
                 joined = &mut relay_task => break joined,
                 next = tokio::time::timeout(idle, rx.recv()) => match next {
                     Ok(Ok(ev)) => {
+                        self.observe_model(&ev).await;
                         // A user turn starting mid-orphan-turn takes the stream
                         // over; stop feeding so two relays never double-process.
                         // Our OWN claim (an agent turn serving a user message)
@@ -600,6 +628,44 @@ mod tests {
             .into_iter()
             .filter(|m| m.r#type == ty)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn runtime_model_transition_is_recorded_once_between_turns() {
+        let rig = rig().await;
+        let mut ws = rig.bus.subscribe();
+        for model in ["initial", "initial", "changed", "changed"] {
+            rig.tx
+                .send(AgentStreamEvent::AcpConfigOption(
+                    json!({"config_options":[{"id":"selector","category":"model","current_value":model}]}),
+                ))
+                .unwrap();
+        }
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let event = ws.recv().await.unwrap();
+                if event.data["type"] == "tips" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(notice.data["data"]["params"]["model"], "changed");
+        // The watcher forwards a config frame after processing each observation.
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if ws.recv().await.unwrap().data["type"] == "acp_config_option" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let rows = rows_of_type(&rig, "tips").await;
+        assert_eq!(rows.len(), 1);
     }
 
     /// Poll until `check` yields Some or ~2s passes.

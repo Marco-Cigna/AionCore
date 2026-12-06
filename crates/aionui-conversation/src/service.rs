@@ -2422,6 +2422,26 @@ impl ConversationService {
         }
 
         if model_changed {
+            if let Some(new) = &req.model {
+                let selected = new.use_model.as_deref().unwrap_or(&new.model);
+                let old = existing
+                    .model
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<aionui_common::ProviderWithModel>(raw).ok());
+                if old.as_ref().is_none_or(|old| {
+                    old.provider_id != new.provider_id || old.use_model.as_deref().unwrap_or(&old.model) != selected
+                }) {
+                    crate::message_persistence::record_model_change(
+                        self.conversation_repo().as_ref(),
+                        self.broadcaster().as_ref(),
+                        user_id,
+                        id,
+                        selected,
+                        false,
+                    )
+                    .await;
+                }
+            }
             info!(
                 model_changed = true,
                 "Conversation updated, killing agent task due to model change"
@@ -3134,6 +3154,14 @@ fn message_locator_count(query: &ListMessagesQuery) -> usize {
 }
 
 impl ConversationService {
+    pub async fn message_anchors(
+        &self,
+        user_id: &str,
+        id: &str,
+    ) -> Result<Vec<aionui_db::MessageAnchorPreview>, ConversationError> {
+        Ok(self.conversation_repo.message_anchors(user_id, id).await?)
+    }
+
     /// List messages for a conversation with cursor-based pagination.
     pub async fn list_messages(
         &self,
@@ -4274,25 +4302,13 @@ impl ConversationService {
     /// scheduler writing an incoming teammate message as a left bubble in the
     /// target agent's conversation so the UI shows who spoke).
     pub async fn insert_raw_message(&self, user_id: &str, row: &MessageRow) -> Result<(), ConversationError> {
-        self.conversation_repo.insert_message(user_id, row).await?;
-
-        let msg_id = row.msg_id.clone().unwrap_or_else(|| row.id.clone());
-        let content_value: serde_json::Value =
-            serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone()));
-        let payload = serde_json::json!({
-            "user_id": user_id,
-            "conversation_id": row.conversation_id,
-            "msg_id": msg_id,
-            "type": row.r#type,
-            "data": content_value,
-            "position": row.position,
-            "status": row.status,
-            "hidden": row.hidden,
-            "replace": true,
-        });
-        self.broadcaster
-            .broadcast(WebSocketMessage::new("message.stream", payload));
-        Ok(())
+        crate::message_persistence::insert_and_broadcast(
+            self.conversation_repo().as_ref(),
+            self.broadcaster().as_ref(),
+            user_id,
+            row,
+        )
+        .await
     }
 
     /// Stop the current streaming response for a conversation.

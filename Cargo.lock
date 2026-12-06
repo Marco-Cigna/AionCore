@@ -641,6 +641,7 @@ dependencies = [
  "aionui-common",
  "async-trait",
  "fs2",
+ "futures-util",
  "serde",
  "serde_json",
  "sqlx",

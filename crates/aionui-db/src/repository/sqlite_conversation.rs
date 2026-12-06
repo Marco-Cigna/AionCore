@@ -1,3 +1,4 @@
+use futures_util::TryStreamExt;
 use sqlx::{Row, SqlitePool};
 
 use aionui_common::{PaginatedResult, TimestampMs};
@@ -9,8 +10,8 @@ use crate::models::{
 };
 use crate::repository::conversation::{
     ConversationFilters, ConversationRowUpdate, IConversationRepository, MentionableCandidatesParams,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow,
-    StaleRuntimeMessageRow,
+    MessageAnchorPreview, MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult,
+    MessageRowUpdate, MessageSearchRow, StaleRuntimeMessageRow,
 };
 
 /// Bump `conversations.updated_at` so the conversation-list sort
@@ -55,152 +56,121 @@ impl SqliteConversationRepository {
         // `claim_run`) so concurrent inserters queue on SQLite's busy handler
         // instead of a read-then-write transaction failing with "database is
         // locked" when it tries to upgrade to the write lock.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
-
-        let result: Result<(), DbError> = async {
-            // Ownership check inside the same transaction as the insert +
-            // bump, so parent-chain authorization and the write are atomic.
-            let exists: i64 =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE user_id = ? AND id = ?)")
-                    .bind(user_id)
-                    .bind(&message.conversation_id)
-                    .fetch_one(&mut *connection)
-                    .await?;
-            if exists == 0 {
-                return Err(DbError::NotFound(format!(
-                    "Conversation '{}' not found",
-                    message.conversation_id
-                )));
-            }
-            sqlx::query(
-                "INSERT INTO messages \
-                    (id, conversation_id, msg_id, type, content, position, \
-                     status, hidden, created_at, backend_turn_id) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&message.id)
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Ownership check inside the same transaction as the insert +
+        // bump, so parent-chain authorization and the write are atomic.
+        let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE user_id = ? AND id = ?)")
+            .bind(user_id)
             .bind(&message.conversation_id)
-            .bind(&message.msg_id)
-            .bind(&message.r#type)
-            .bind(&message.content)
-            .bind(&message.position)
-            .bind(&message.status)
-            .bind(message.hidden)
-            .bind(message.created_at)
-            .bind(&message.backend_turn_id)
-            .execute(&mut *connection)
+            .fetch_one(&mut *transaction)
             .await?;
-
-            // Persisting a message bumps the parent conversation's recency so
-            // the conversation-list sort floats fresh activity to the top;
-            // MAX() keeps recency monotonic under out-of-order upserts.
-            sqlx::query("UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?")
-                .bind(message.created_at)
-                .bind(&message.conversation_id)
-                .execute(&mut *connection)
-                .await?;
-            Ok(())
+        if exists == 0 {
+            return Err(DbError::NotFound(format!(
+                "Conversation '{}' not found",
+                message.conversation_id
+            )));
         }
-        .await;
+        sqlx::query(
+            "INSERT INTO messages \
+                (id, conversation_id, msg_id, type, content, position, \
+                 status, hidden, created_at, backend_turn_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&message.id)
+        .bind(&message.conversation_id)
+        .bind(&message.msg_id)
+        .bind(&message.r#type)
+        .bind(&message.content)
+        .bind(&message.position)
+        .bind(&message.status)
+        .bind(message.hidden)
+        .bind(message.created_at)
+        .bind(&message.backend_turn_id)
+        .execute(&mut *transaction)
+        .await?;
 
-        match result {
-            Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
-        }
+        // Persisting a message bumps the parent conversation's recency so
+        // the conversation-list sort floats fresh activity to the top;
+        // MAX() keeps recency monotonic under out-of-order upserts.
+        sqlx::query("UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?")
+            .bind(message.created_at)
+            .bind(&message.conversation_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn upsert_message_once(&self, user_id: &str, message: &MessageRow) -> Result<(), DbError> {
         // Writer-lock-first transaction; see `insert_message_once` for why.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "INSERT INTO messages \
+            (id, conversation_id, msg_id, type, content, position, \
+             status, hidden, created_at, backend_turn_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET \
+            content = CASE \
+                WHEN messages.status IN ('finish', 'error') AND excluded.status = 'work' THEN \
+                    CASE messages.type \
+                        WHEN 'acp_tool_call' THEN json_set( \
+                            json_patch(messages.content, excluded.content), \
+                            '$.update.status', \
+                            json_extract(messages.content, '$.update.status') \
+                        ) \
+                        ELSE json_set( \
+                            json_patch(messages.content, excluded.content), \
+                            '$.status', \
+                            json_extract(messages.content, '$.status') \
+                        ) \
+                    END \
+                ELSE json_patch(messages.content, excluded.content) \
+            END, \
+            status = CASE \
+                WHEN messages.status IN ('finish', 'error') AND excluded.status = 'work' THEN messages.status \
+                ELSE excluded.status \
+            END, \
+            position = COALESCE(messages.position, excluded.position), \
+            hidden = excluded.hidden, \
+            created_at = MIN(messages.created_at, excluded.created_at), \
+            backend_turn_id = COALESCE(messages.backend_turn_id, excluded.backend_turn_id) \
+         WHERE messages.conversation_id = excluded.conversation_id \
+           AND EXISTS ( \
+                SELECT 1 FROM conversations c \
+                WHERE c.id = messages.conversation_id AND c.user_id = ? \
+           )",
+        )
+        .bind(&message.id)
+        .bind(&message.conversation_id)
+        .bind(&message.msg_id)
+        .bind(&message.r#type)
+        .bind(&message.content)
+        .bind(&message.position)
+        .bind(&message.status)
+        .bind(message.hidden)
+        .bind(message.created_at)
+        .bind(&message.backend_turn_id)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
 
-        let result: Result<(), DbError> = async {
-            let result = sqlx::query(
-                "INSERT INTO messages \
-                (id, conversation_id, msg_id, type, content, position, \
-                 status, hidden, created_at, backend_turn_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-                content = CASE \
-                    WHEN messages.status IN ('finish', 'error') AND excluded.status = 'work' THEN \
-                        CASE messages.type \
-                            WHEN 'acp_tool_call' THEN json_set( \
-                                json_patch(messages.content, excluded.content), \
-                                '$.update.status', \
-                                json_extract(messages.content, '$.update.status') \
-                            ) \
-                            ELSE json_set( \
-                                json_patch(messages.content, excluded.content), \
-                                '$.status', \
-                                json_extract(messages.content, '$.status') \
-                            ) \
-                        END \
-                    ELSE json_patch(messages.content, excluded.content) \
-                END, \
-                status = CASE \
-                    WHEN messages.status IN ('finish', 'error') AND excluded.status = 'work' THEN messages.status \
-                    ELSE excluded.status \
-                END, \
-                position = COALESCE(messages.position, excluded.position), \
-                hidden = excluded.hidden, \
-                created_at = MIN(messages.created_at, excluded.created_at), \
-                backend_turn_id = COALESCE(messages.backend_turn_id, excluded.backend_turn_id) \
-             WHERE messages.conversation_id = excluded.conversation_id \
-               AND EXISTS ( \
-                    SELECT 1 FROM conversations c \
-                    WHERE c.id = messages.conversation_id AND c.user_id = ? \
-               )",
-            )
-            .bind(&message.id)
-            .bind(&message.conversation_id)
-            .bind(&message.msg_id)
-            .bind(&message.r#type)
-            .bind(&message.content)
-            .bind(&message.position)
-            .bind(&message.status)
-            .bind(message.hidden)
+        // 0 rows: either the id exists under another conversation, or the
+        // user-scope EXISTS guard rejected a foreign owner. The rollback
+        // below means the timestamp bump never applies either way.
+        if result.rows_affected() == 0 {
+            return Err(DbError::Conflict(format!(
+                "Message with id '{}' already exists outside the requested conversation",
+                message.id
+            )));
+        }
+
+        sqlx::query("UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?")
             .bind(message.created_at)
-            .bind(&message.backend_turn_id)
-            .bind(user_id)
-            .execute(&mut *connection)
+            .bind(&message.conversation_id)
+            .execute(&mut *transaction)
             .await?;
-
-            // 0 rows: either the id exists under another conversation, or the
-            // user-scope EXISTS guard rejected a foreign owner. The rollback
-            // below means the timestamp bump never applies either way.
-            if result.rows_affected() == 0 {
-                return Err(DbError::Conflict(format!(
-                    "Message with id '{}' already exists outside the requested conversation",
-                    message.id
-                )));
-            }
-
-            sqlx::query("UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?")
-                .bind(message.created_at)
-                .bind(&message.conversation_id)
-                .execute(&mut *connection)
-                .await?;
-            Ok(())
-        }
-        .await;
-
-        match result {
-            Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
-        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn visible_message_exists_before(
@@ -790,6 +760,53 @@ impl IConversationRepository for SqliteConversationRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn message_anchors(&self, user_id: &str, conv_id: &str) -> Result<Vec<MessageAnchorPreview>, DbError> {
+        let mut rows = sqlx::query(
+            "SELECT m.id, m.msg_id, m.position, CASE WHEN json_valid(m.content) THEN
+                CASE json_type(m.content) WHEN 'text' THEN json_extract(m.content, '$')
+                ELSE json_extract(m.content, '$.content') END ELSE m.content END AS body
+             FROM conversations c JOIN messages m ON m.conversation_id = c.id
+             WHERE c.id = ? AND c.user_id = ? AND m.type = 'text' AND m.hidden = 0
+               AND m.position IN ('left', 'right') ORDER BY m.created_at, m.id",
+        )
+        .bind(conv_id)
+        .bind(user_id)
+        .fetch(&self.pool);
+        let mut anchors: Vec<MessageAnchorPreview> = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            let user_turn = row.try_get::<&str, _>("position")? == "right";
+            if !user_turn && anchors.last().is_none_or(|anchor| !anchor.answer.is_empty()) {
+                continue;
+            }
+            let Some(body) = row.try_get::<Option<&str>, _>("body")? else {
+                continue;
+            };
+            let mut chars = body
+                .split_whitespace()
+                .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+                .skip(1);
+            let mut preview: String = chars.by_ref().take(120).collect();
+            if preview.is_empty() {
+                continue;
+            }
+            if chars.next().is_some() {
+                preview.pop();
+                preview.push('…');
+            }
+            if user_turn {
+                anchors.push(MessageAnchorPreview {
+                    message_id: row.try_get("id")?,
+                    msg_id: row.try_get("msg_id")?,
+                    question: preview,
+                    answer: String::new(),
+                });
+            } else if let Some(anchor) = anchors.last_mut() {
+                anchor.answer = preview;
+            }
+        }
+        Ok(anchors)
     }
 
     async fn list_messages_page(
@@ -1657,6 +1674,48 @@ mod tests {
     const SYSTEM_USER_ID: &str = "system_default_user";
 
     // ── Conversation CRUD tests ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn anchors_return_visible_turns_and_the_first_reply_for_the_owner() {
+        let (repo, _db) = setup().await;
+        let conv = sample_conversation(SYSTEM_USER_ID);
+        repo.create(&conv).await.unwrap();
+        for (i, (position, text, hidden, kind)) in [
+            ("left", "preface", false, "text"),
+            ("right", " first\nquestion ", false, "text"),
+            ("left", "tool", false, "tool_call"),
+            ("left", "private", true, "text"),
+            ("left", "answer", false, "text"),
+            ("left", "more", false, "text"),
+            ("right", "next", false, "text"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = MessageRow {
+                created_at: i as i64,
+                position: Some(position.into()),
+                hidden,
+                r#type: kind.into(),
+                content: serde_json::json!({"content": text}).to_string(),
+                ..sample_message(&conv.id)
+            };
+            repo.insert_message(SYSTEM_USER_ID, &row).await.unwrap();
+        }
+        let rows = repo.message_anchors(SYSTEM_USER_ID, &conv.id).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (&rows[0].question[..], &rows[0].answer[..]),
+            ("first question", "answer")
+        );
+        assert!(rows[1].answer.is_empty());
+        assert!(
+            repo.message_anchors("different-user", &conv.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn create_and_get_conversation() {

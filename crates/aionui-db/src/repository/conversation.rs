@@ -7,6 +7,14 @@ use crate::models::{
     UpsertConversationAssistantSnapshotParams,
 };
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageAnchorPreview {
+    pub message_id: String,
+    pub msg_id: Option<String>,
+    pub question: String,
+    pub answer: String,
+}
+
 /// Conversation + message data access abstraction.
 ///
 /// Covers conversation CRUD, extended queries (source/chat, cron-job,
@@ -132,6 +140,13 @@ pub trait IConversationRepository: Send + Sync {
     }
 
     // ── Message operations ──────────────────────────────────────────
+
+    /// Visible user turns with short question and first-answer previews, in display order.
+    async fn message_anchors(&self, _user_id: &str, _conv_id: &str) -> Result<Vec<MessageAnchorPreview>, DbError> {
+        Err(DbError::Init(
+            "Message anchors are unsupported by this repository".into(),
+        ))
+    }
 
     /// Returns cursor-paginated messages for a conversation in ascending display order.
     async fn list_messages_page(

@@ -6,6 +6,68 @@ use tracing::warn;
 use crate::runtime_persistence::RuntimeWriteKind;
 use crate::service::ConversationService;
 
+use aionui_api_types::WebSocketMessage;
+use aionui_db::IConversationRepository;
+use aionui_realtime::EventBroadcaster;
+
+pub(crate) async fn insert_and_broadcast(
+    repo: &dyn IConversationRepository,
+    broadcaster: &dyn EventBroadcaster,
+    user_id: &str,
+    row: &MessageRow,
+) -> Result<(), crate::ConversationError> {
+    repo.insert_message(user_id, row).await?;
+
+    let msg_id = row.msg_id.clone().unwrap_or_else(|| row.id.clone());
+    let content_value: serde_json::Value =
+        serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone()));
+    let payload = serde_json::json!({
+        "user_id": user_id,
+        "conversation_id": row.conversation_id,
+        "msg_id": msg_id,
+        "type": row.r#type,
+        "data": content_value,
+        "position": row.position,
+        "status": row.status,
+        "hidden": row.hidden,
+        "replace": true,
+    });
+    broadcaster.broadcast(WebSocketMessage::new("message.stream", payload));
+    Ok(())
+}
+
+pub(crate) async fn record_model_change(
+    repo: &dyn IConversationRepository,
+    broadcaster: &dyn EventBroadcaster,
+    user_id: &str,
+    conversation_id: &str,
+    model: &str,
+    pending: bool,
+) {
+    let (code, content) = if pending {
+        ("MODEL_NEXT_TURN", format!("Model for the next turn: {model}"))
+    } else {
+        ("MODEL_CHANGED", format!("Model switched to {model}"))
+    };
+    let id = ConversationService::mint_msg_id();
+    let row = MessageRow {
+        msg_id: Some(id.clone()),
+        id,
+        conversation_id: conversation_id.into(),
+        r#type: "tips".into(),
+        position: Some("center".into()),
+        status: Some("finish".into()),
+        content: serde_json::json!({"type":"info", "content":content, "code":code, "params":{"model":model}})
+            .to_string(),
+        hidden: false,
+        created_at: now_ms(),
+        backend_turn_id: None,
+    };
+    if let Err(error) = insert_and_broadcast(repo, broadcaster, user_id, &row).await {
+        warn!(conversation_id, error = %ErrorChain(&error), "Could not record model switch in chat");
+    }
+}
+
 impl ConversationService {
     pub(crate) async fn persist_send_failure_tip(
         &self,
