@@ -4364,14 +4364,6 @@ impl TeamSessionService {
         let lead_conversation_id = previous_lead.conversation_id.clone();
         let previous_backend = previous_lead.backend.clone();
         let previous_model = previous_lead.model.clone();
-        let new_model = req
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| previous_model.clone());
-
         // Validate the target backend before touching anything. Only the runtime
         // config is patched (the conversation keeps its type), so the new backend
         // must run on the same agent type as the current one.
@@ -4384,6 +4376,14 @@ impl TeamSessionService {
                 "cannot switch the Lead from {previous_backend} to {new_backend}: different agent types"
             )));
         }
+        let new_model = match req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(model) => model.to_owned(),
+            None if new_backend == previous_backend => previous_model.clone(),
+            None => new_metadata
+                .as_ref()
+                .and_then(spawn_support::catalog_default_model)
+                .unwrap_or_default(),
+        };
         self.require_context_reset_support(user_id, team_id, &previous_lead)
             .await?;
         // The new CLI needs its own auto-approve mode id; keeping the old
@@ -4420,6 +4420,19 @@ impl TeamSessionService {
             None,
         );
 
+        let mut config_patch = serde_json::json!({"backend": new_backend, "current_model_id": new_model});
+        let mut rollback_patch = serde_json::json!({"backend": previous_backend, "current_model_id": previous_model});
+        if previous_backend != new_backend
+            && let Some(metadata) = &new_metadata
+        {
+            // ACP resolves an explicit agent_id before the cached session identity or backend slug.
+            rollback_patch["agent_id"] = self
+                .conversation_port
+                .runtime_agent_id(&lead_conversation_id)
+                .await?
+                .into();
+            config_patch["agent_id"] = metadata.id.clone().into();
+        }
         let session = self.sessions.get(team_id).map(|e| Arc::clone(&e.session));
         let rebuild = match session.as_deref() {
             Some(sess) => Some(
@@ -4461,13 +4474,7 @@ impl TeamSessionService {
         let agents_json = serde_json::to_string(&team.agents)?;
         if let Err(error) = self
             .conversation_port
-            .patch_runtime_config(
-                &lead_conversation_id,
-                serde_json::json!({
-                    "backend": new_backend,
-                    "current_model_id": new_model,
-                }),
-            )
+            .patch_runtime_config(&lead_conversation_id, config_patch)
             .await
         {
             abort_gate();
@@ -4496,13 +4503,7 @@ impl TeamSessionService {
             let previous_mode = session_mode_for_backend(&previous_backend, previous_type, previous_metadata.as_ref());
             let _ = self
                 .conversation_port
-                .patch_runtime_config(
-                    &lead_conversation_id,
-                    serde_json::json!({
-                        "backend": previous_backend,
-                        "current_model_id": previous_model,
-                    }),
-                )
+                .patch_runtime_config(&lead_conversation_id, rollback_patch)
                 .await;
             let _ = self
                 .provisioner()
@@ -4524,7 +4525,12 @@ impl TeamSessionService {
             warn!(team_id, slot_id = %lead_slot_id, %error, "lead switch could not clear the context anchor");
         }
 
-        let divider_message = format!("Lead switched to {new_backend} · {new_model} · handoff saved");
+        let model_label = if new_model.is_empty() {
+            "provider default"
+        } else {
+            &new_model
+        };
+        let mut divider_message = format!("Lead switched to {new_backend} · {model_label} · handoff saved");
         let mut runtime_status = TeamContextResetRuntimeStatus::Ready;
         if let (Some(sess), Some((_gate, lease))) = (session, rebuild) {
             if let Err(error) = sess
@@ -4575,6 +4581,9 @@ impl TeamSessionService {
                 }
             } else {
                 runtime_status = TeamContextResetRuntimeStatus::Failed;
+            }
+            if matches!(runtime_status, TeamContextResetRuntimeStatus::Failed) {
+                divider_message.push_str(" · Lead failed to restart");
             }
             let _ = sess
                 .project_team_system_divider(&lead_slot_id, divider_message.clone())
@@ -6693,6 +6702,42 @@ mod tests {
         let extra = conv_repo.get_extra(&reloaded.assistants[0].conversation_id).unwrap();
         assert_eq!(extra["backend"], "codex");
         assert_eq!(extra["session_mode"], "codex-full-auto");
+        assert_eq!(extra["agent_id"], "agent-codex");
+    }
+
+    #[tokio::test]
+    async fn switch_lead_provider_uses_destination_default_and_preserves_same_provider_model() {
+        use crate::service::spawn_support::tests::agent_metadata_row;
+        let mut codex = agent_metadata_row("codex", None);
+        codex.available_models = Some(r#"{"current_model_id":"codex-default"}"#.into());
+        let (svc, _, _, conversations, _) =
+            crate::test_utils::workspace_harness::setup_with_agent_metadata_rows(vec![codex]);
+        let team = svc
+            .create_team("user-test", single_agent_team_request("Defaults"))
+            .await
+            .unwrap();
+        for (model, expected) in [(None, "codex-default"), (Some("custom"), "custom"), (None, "custom")] {
+            let switched = svc
+                .switch_lead_provider(
+                    "user-test",
+                    &team.id,
+                    aionui_api_types::SwitchLeadProviderRequest {
+                        backend: "codex".into(),
+                        model: model.map(str::to_owned),
+                        reason: None,
+                        force_now: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(switched.model, expected);
+            let agent = &svc.get_team("user-test", &team.id).await.unwrap().assistants[0];
+            assert_eq!(agent.model, expected);
+            assert_eq!(
+                conversations.get_extra(&agent.conversation_id).unwrap()["current_model_id"],
+                expected
+            );
+        }
     }
 
     #[tokio::test]

@@ -106,6 +106,10 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
 
     async fn patch_runtime_config(&self, conversation_id: &str, patch: serde_json::Value) -> Result<(), TeamError>;
 
+    async fn runtime_agent_id(&self, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
+
     async fn persist_confirmed_model(&self, conversation_id: &str, model: &str) -> Result<(), TeamError> {
         self.patch_runtime_config(conversation_id, serde_json::json!({ "current_model_id": model }))
             .await

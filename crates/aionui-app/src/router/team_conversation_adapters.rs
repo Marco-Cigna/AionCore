@@ -624,6 +624,17 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             .map_err(map_conversation_update_error)
     }
 
+    async fn runtime_agent_id(&self, conversation_id: &str) -> Result<Option<String>, TeamError> {
+        let user = self.require_owner_user_id(conversation_id).await?;
+        let row = self
+            .conversation_repo
+            .get(&user, conversation_id)
+            .await?
+            .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+        let extra: serde_json::Value = serde_json::from_str(&row.extra)?;
+        Ok(extra["agent_id"].as_str().map(str::to_owned))
+    }
+
     async fn persist_confirmed_model(&self, conversation_id: &str, model: &str) -> Result<(), TeamError> {
         let user_id = self.require_owner_user_id(conversation_id).await?;
         self.conversation_service

@@ -50,6 +50,22 @@ pub(crate) async fn cli_backend_metadata(
     Ok(find_cli_backend_metadata(&rows, backend))
 }
 
+pub(super) fn catalog_default_model(row: &AgentMetadataRow) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(row.available_models.as_deref()?).ok()?;
+    if let Some(id) = json.get("current_model_id").and_then(|v| v.as_str())
+        && !id.is_empty()
+    {
+        return Some(id.to_owned());
+    }
+    let arr = json
+        .get("available_models")
+        .and_then(|v| v.as_array())
+        .or_else(|| json.as_array())?;
+    arr.first()
+        .and_then(|e| e.get("id").and_then(|v| v.as_str()))
+        .map(|s| s.to_owned())
+}
+
 /// The runtime `AgentType` for a backend slug.
 ///
 /// The row wins when there is one: a backend slug like `claude` is not itself
@@ -190,19 +206,7 @@ impl TeamSessionService {
             .find_builtin_by_backend_for_user(user_id, backend)
             .await
             .ok()??;
-        let json: serde_json::Value = serde_json::from_str(row.available_models.as_deref()?).ok()?;
-        if let Some(id) = json.get("current_model_id").and_then(|v| v.as_str())
-            && !id.is_empty()
-        {
-            return Some(id.to_owned());
-        }
-        let arr = json
-            .get("available_models")
-            .and_then(|v| v.as_array())
-            .or_else(|| json.as_array())?;
-        arr.first()
-            .and_then(|e| e.get("id").and_then(|v| v.as_str()))
-            .map(|s| s.to_owned())
+        catalog_default_model(&row)
     }
 
     pub async fn spawn_agent_in_session(
