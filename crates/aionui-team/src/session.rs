@@ -9,7 +9,7 @@ use aionui_api_types::{
     TeamEfficiencySettings, TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus,
     TeamQueuedPolicy, TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
-use aionui_common::{AgentKillReason, TimestampMs, generate_id};
+use aionui_common::{AgentKillReason, TimestampMs, generate_id, now_ms};
 use aionui_db::ITeamRepository;
 use aionui_db::models::TeamTurnUsageRow;
 use aionui_realtime::EventBroadcaster;
@@ -164,6 +164,9 @@ pub struct TeamSession {
     /// while selecting and claiming keeps two passes from planning on the same
     /// board snapshot.
     dispatch_lock: tokio::sync::Mutex<()>,
+    // Prevent mailbox recovery from claiming a freshly persisted assignment
+    // while its routing and enqueue are being published.
+    assignment_publication: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Set after the session lifecycle performs its system recovery mailbox scan.
     /// Written by `try_start_recovery_drain` and read by later scan attempts so
     /// ordinary event-loop notifications cannot repeatedly create recovery runs.
@@ -233,6 +236,15 @@ impl TeamSession {
             team_run_manager.clone(),
         ));
 
+        for (slot, backend, model, until) in repo.active_capacity_windows(&user_id, &team.id).await? {
+            if let Some(agent) = team
+                .agents
+                .iter()
+                .find(|a| a.slot_id == slot && a.backend == backend && a.model == model)
+            {
+                work_coordinator.restore_quota(&slot, target_role_for(agent.role), until);
+            }
+        }
         let scheduler = Arc::new(TeammateManager::new_with_efficiency_settings(
             team.id.clone(),
             user_id.clone(),
@@ -290,6 +302,7 @@ impl TeamSession {
             last_idle_at: DashMap::new(),
             auto_handoff_in_flight: DashMap::new(),
             dispatch_lock: tokio::sync::Mutex::new(()),
+            assignment_publication: DashMap::new(),
             recovery_scan_completed: AtomicBool::new(false),
         })
     }
@@ -369,6 +382,11 @@ impl TeamSession {
         service.provisioner().team_tool_transport(&self.user_id, agent).await
     }
 
+    pub(crate) async fn lock_assignment_publication(&self, slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.assignment_publication.entry(slot.to_owned()).or_default().clone();
+        lock.lock_owned().await
+    }
+
     pub(crate) async fn prepare_next_batch(&self, slot_id: &str) -> Result<PrepareBatchResult, TeamError> {
         if self.start_pending_mcp_refresh(slot_id) {
             return Ok(PrepareBatchResult::Blocked);
@@ -398,6 +416,7 @@ impl TeamSession {
         // Only intents already queued before this snapshot are eligible for stale
         // cleanup. A concurrently committed intent may not appear in the snapshot,
         // but must remain claimable for the authoritative post-claim reread below.
+        let publication = self.lock_assignment_publication(slot_id).await;
         let stale_candidates = self.work_coordinator.mailbox_reconcile_candidates(slot_id);
         let unread = self
             .mailbox
@@ -414,7 +433,9 @@ impl TeamSession {
             &stale_candidates,
         );
 
-        match self.work_coordinator.next(slot_id) {
+        let next = self.work_coordinator.next(slot_id);
+        drop(publication);
+        match next {
             ReconcileDecision::Claim(batch) => {
                 let claimed_rows = match self
                     .mailbox
@@ -465,9 +486,17 @@ impl TeamSession {
                     .into_iter()
                     .map(|member| member.slot_id)
                     .collect();
-                let active_task = tasks
+                let assigned = claimed_unread
                     .iter()
-                    .find(|task| task.status == TaskStatus::InProgress && task.owner.as_deref() == Some(slot_id));
+                    .filter(|msg| msg.from_agent_id == "system")
+                    .find_map(|msg| msg.summary.as_deref()?.strip_prefix("task-assignment/"));
+                let mut owned = tasks
+                    .iter()
+                    .filter(|task| task.status == TaskStatus::InProgress && task.owner.as_deref() == Some(slot_id));
+                let active_task = match assigned {
+                    Some(id) => owned.find(|task| task.id == id),
+                    None => owned.next().filter(|_| owned.next().is_none()),
+                };
                 let active_task_id = active_task.map(|task| task.id.clone());
                 let (first_message, needs_role_prompt) = if batch.is_command {
                     // ELECTRON-3RN: a recognized slash command turn is sent bare —
@@ -1183,11 +1212,19 @@ impl TeamSession {
 
         let mut recovered_slots = Vec::new();
         for agent in self.scheduler.list_agents().await {
-            // First-start recovery only drains the lead slot. Teammates are
+            // Ordinary teammate messages wait for a lazy wake. Teammates are
             // dormant at first start (leader-only warmup); their unread mailbox
             // rows are recovered when each is lazily woken and its event loop's
             // reconcile_mailbox back-scans them (spec 5.1).
             if agent.role != TeammateRole::Lead {
+                let unread = self.mailbox.peek_unread(&self.team.id, &agent.slot_id).await?;
+                if unread.iter().any(|m| {
+                    m.from_agent_id == "system"
+                        && m.summary.as_deref().is_some_and(|s| s.starts_with("task-assignment/"))
+                }) {
+                    self.ensure_member_runtime_lazy(&agent.slot_id, true).await?;
+                    self.event_loops.notify(&agent.slot_id);
+                }
                 continue;
             }
             let unread = self
@@ -2042,6 +2079,127 @@ impl TeamSession {
         Ok(())
     }
 
+    pub(crate) async fn record_assignment_start(&self, receipt: &str) -> Result<(), TeamError> {
+        Ok(self
+            .repo
+            .record_assignment_start(&self.user_id, &self.team.id, receipt, now_ms())
+            .await?)
+    }
+
+    pub(crate) async fn persist_quota(&self, slot: &str, until: i64) -> Result<(), TeamError> {
+        let source = self.scheduler.get_agent(slot).await?;
+        for agent in self.scheduler.list_agents().await {
+            // An identical configured assistant, backend, executable and model
+            // share the same routing configuration. Unknown identities stay local.
+            let shared = source.assistant_id.is_some()
+                && source.assistant_id == agent.assistant_id
+                && source.backend == agent.backend
+                && source.model == agent.model
+                && source.cli_path == agent.cli_path;
+            if agent.slot_id != slot && !shared {
+                continue;
+            }
+            let deadline = self
+                .work_coordinator
+                .slot_snapshot(&agent.slot_id)
+                .and_then(|s| s.quota_retry_at_ms)
+                .unwrap_or(until)
+                .max(until);
+            self.work_coordinator
+                .restore_quota(&agent.slot_id, target_role_for(agent.role), deadline);
+            self.repo
+                .record_capacity_window(
+                    &self.user_id,
+                    &self.team.id,
+                    &agent.slot_id,
+                    &agent.backend,
+                    &agent.model,
+                    deadline,
+                )
+                .await?;
+            self.event_loops.notify(&agent.slot_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_assignment_stalls(
+        &self,
+        notified: &mut std::collections::HashSet<String>,
+    ) -> Result<(), TeamError> {
+        if self.efficiency_settings().paused {
+            return Ok(());
+        }
+        let cutoff = now_ms() - 60_000;
+        let rows = self.repo.stalled_receipts(&self.user_id, &self.team.id, cutoff).await?;
+        notified.retain(|id| rows.iter().any(|(receipt, _, _)| receipt == id));
+        let Some(lead) = self.scheduler.find_lead_slot_id().await else {
+            return Ok(());
+        };
+        let mut notices = Vec::new();
+        for (id, task, slot) in &rows {
+            if !notified.contains(id)
+                && self.work_coordinator.slot_snapshot(slot).is_none_or(|s| {
+                    s.quota_retry_at_ms.is_none()
+                        && s.state != crate::work_coordinator::SlotPhase::Paused
+                        && s.active_batch.is_none()
+                        && s.idle_since_ms.is_none_or(|idle| idle <= cutoff)
+                })
+            {
+                notices.push((id, format!(
+                    "Task {task} is assigned to {slot} with no active turn. Inspect the queue, approval state and saved work. Resume or reassign the remaining work."
+                )));
+            }
+        }
+        if !notices.is_empty() {
+            let content = notices
+                .iter()
+                .map(|(_, line)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.enqueue_worker_notice(
+                &lead,
+                &content,
+                "Assignments needing follow-up",
+                WorkSource::DeliveryFailureNotification,
+            )
+            .await?;
+            notified.extend(notices.into_iter().map(|(id, _)| id.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn enqueue_assignment(&self, slot: &str, receipt: &str) -> Result<(), TeamError> {
+        self.ensure_member_runtime_lazy(slot, true).await?;
+        self.enqueue_system_work(slot, WorkSource::TaskAssignment, Some(receipt.to_owned()), None)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn return_quota_assignment(
+        &self,
+        slot: &str,
+        message: &MailboxMessage,
+    ) -> Result<bool, TeamError> {
+        let Some(task) = message
+            .summary
+            .as_deref()
+            .and_then(|s| s.strip_prefix("task-assignment/"))
+        else {
+            return Ok(false);
+        };
+        if message.from_agent_id != "system" || !self.efficiency_settings().auto_dispatch {
+            return Ok(false);
+        }
+        let released = self
+            .repo
+            .return_assignment(&self.user_id, &self.team.id, slot, task, &message.id)
+            .await?;
+        if released {
+            self.task_board.reload_and_broadcast(&self.team.id, task).await?;
+        }
+        Ok(released)
+    }
+
     /// Delivers a `team_run_check` completion report to the calling slot's
     /// mailbox and wakes ONLY that slot (Phase 3.3).
     pub(crate) async fn enqueue_check_completion(
@@ -2049,6 +2207,17 @@ impl TeamSession {
         slot_id: &str,
         content: &str,
         summary: &str,
+    ) -> Result<(), TeamError> {
+        self.enqueue_worker_notice(slot_id, content, summary, WorkSource::CheckCompleted)
+            .await
+    }
+
+    pub(crate) async fn enqueue_worker_notice(
+        &self,
+        slot_id: &str,
+        content: &str,
+        summary: &str,
+        source: WorkSource,
     ) -> Result<(), TeamError> {
         self.ensure_member_runtime_lazy(slot_id, false).await?;
         let msg = self
@@ -2062,8 +2231,7 @@ impl TeamSession {
                 Some(summary),
             )
             .await?;
-        self.enqueue_system_work(slot_id, WorkSource::RecoveryDrain, Some(msg.id), None)
-            .await?;
+        self.enqueue_system_work(slot_id, source, Some(msg.id), None).await?;
         Ok(())
     }
 

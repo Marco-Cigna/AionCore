@@ -292,10 +292,23 @@ pub(crate) fn select_ready_dispatch_assignments_with_suspended_slots(
         .filter_map(|t| t.contract.as_ref().map(|c| c.owned_paths.clone()))
         .collect();
 
-    for task in tasks
+    // Give blockers a bounded head start. Age eventually wins even under a
+    // steady stream of new dependencies.
+    let mut dependents = HashMap::<&str, i64>::new();
+    for task in tasks.iter().filter(|task| task.status == TaskStatus::Pending) {
+        for dependency in &task.blocked_by {
+            *dependents.entry(dependency).or_default() += 1;
+        }
+    }
+    let mut pending: Vec<_> = tasks
         .iter()
-        .filter(|t| t.status == TaskStatus::Pending && t.owner.as_deref().is_none_or(str::is_empty))
-    {
+        .filter(|task| task.status == TaskStatus::Pending && task.owner.as_deref().is_none_or(str::is_empty))
+        .collect();
+    pending.sort_by_key(|task| {
+        let count = dependents.get(task.id.as_str()).copied().unwrap_or_default().min(5);
+        task.created_at.saturating_sub(count * 60_000)
+    });
+    for task in pending {
         if occupied_slots + assignments.len() >= max_workers {
             break;
         }
@@ -421,6 +434,34 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn blockers_get_a_bounded_priority_boost() {
+        let agents = vec![worker("w", "Worker", TeammateStatus::Idle)];
+        let settings = TeamEfficiencySettings {
+            auto_dispatch: true,
+            max_workers: 1,
+            ..Default::default()
+        };
+        let mut older = task("older", TaskStatus::Pending);
+        let mut root = task("root", TaskStatus::Pending);
+        root.created_at = 40_000;
+        let mut dependent = task("child", TaskStatus::Pending);
+        dependent.blocked_by = vec!["root".into()];
+        let pick = |older: TeamTask| {
+            select_ready_dispatch_assignments(
+                &[older, root.clone(), dependent.clone()],
+                &agents,
+                &settings,
+                &HashSet::new(),
+            )[0]
+            .task_id
+            .clone()
+        };
+        assert_eq!(pick(older.clone()), "root");
+        older.created_at = -30_000;
+        assert_eq!(pick(older), "older");
     }
 
     #[test]

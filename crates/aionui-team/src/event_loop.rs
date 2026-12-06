@@ -158,6 +158,23 @@ async fn run_event_loop(
             if *shutdown_rx.borrow() {
                 return;
             }
+            if let Some(until) = ctx
+                .session
+                .work_coordinator()
+                .slot_snapshot(&ctx.slot_id)
+                .and_then(|s| s.quota_retry_at_ms)
+            {
+                let wait = Duration::from_millis(until.saturating_sub(now_ms()).max(0) as u64);
+                tokio::select! {
+                    _ = shutdown_rx.wait_for(|stopped| *stopped) => return,
+                    _ = notify.notified() => continue,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                ctx.session.work_coordinator().clear_expired_quota(&ctx.slot_id);
+                if let Some(service) = ctx.session.service_upgrade() {
+                    let _ = service.try_auto_dispatch_team(&ctx.team_id).await;
+                }
+            }
             // Phase 1.3: coalesce Background-priority wakes briefly so multiple
             // background mails land in one turn. Higher-priority work breaks out
             // of the window immediately.
@@ -285,6 +302,14 @@ async fn execute_and_finalize(
     let conversation_id = input.conversation_id.clone();
     let callback_batch = batch.clone();
     let callback_started = started_seen.clone();
+    let receipt = input
+        .unread
+        .iter()
+        .find(|m| {
+            m.from_agent_id == "system" && m.summary.as_deref().is_some_and(|s| s.starts_with("task-assignment/"))
+        })
+        .map(|m| m.id.clone());
+    let receipt_session = ctx.session.clone();
     let callback_emitter = ctx.session.team_event_emitter();
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
         let coordinator = coordinator.clone();
@@ -295,10 +320,17 @@ async fn execute_and_finalize(
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
         let started_task_id = started_task_id.clone();
+        let receipt = receipt.clone();
+        let receipt_session = receipt_session.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
             match coordinator.mark_started(&batch, &started.turn_id, started_task_id.as_deref()) {
                 StartCommitResult::Accepted => {
+                    if let Some(receipt) = receipt
+                        && let Err(error) = receipt_session.record_assignment_start(&receipt).await
+                    {
+                        warn!(%error,"could not persist assignment start");
+                    }
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
                             TEAM_CHILD_TURN_STARTED_EVENT,
@@ -430,6 +462,14 @@ async fn execute_and_finalize(
                     now_ms(),
                 )
                 .await;
+            let unstarted_receipts = if started_seen.load(Ordering::SeqCst) {
+                &[][..]
+            } else {
+                &input.unread
+            };
+            if handle_quota(ctx, &batch, Some(&error_summary), unstarted_receipts).await {
+                return ExecuteResult::ContinueDraining;
+            }
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
             finalize_failed_delivery(ctx, &batch, &failure, Some(&error_summary), shutdown_rx).await;
@@ -494,6 +534,27 @@ async fn execute_and_finalize(
     } else {
         should_finalize_idle = false;
         ctx.session.clear_wake_board_snapshot(&ctx.slot_id);
+        // A started turn may already have edited files or invoked an external tool.
+        // Keep its owner until the Lead can check the result and hand it off.
+        if handle_quota(ctx, &batch, outcome.error_message.as_deref(), &[]).await {
+            for id in &batch.team_run_ids {
+                ctx.session.team_event_emitter().broadcast_child_turn(
+                    TEAM_CHILD_TURN_COMPLETED_EVENT,
+                    TeamChildTurnPayload {
+                        team_id: ctx.team_id.clone(),
+                        team_run_id: id.clone(),
+                        slot_id: ctx.slot_id.clone(),
+                        role: target_role_for(input.agent_role),
+                        conversation_id: outcome.conversation_id.clone(),
+                        turn_id: outcome.turn_id.clone(),
+                        status: TeamRunStatus::Failed,
+                        reason: Some("model_quota".into()),
+                        replacement_message_id: None,
+                    },
+                );
+            }
+            return ExecuteResult::ContinueDraining;
+        }
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
         finalize_failed_delivery(ctx, &batch, &failure, outcome.error_message.as_deref(), shutdown_rx).await;
@@ -574,6 +635,69 @@ async fn execute_and_finalize(
         }
     }
     ExecuteResult::ContinueDraining
+}
+
+async fn handle_quota(
+    ctx: &AgentLoopContext,
+    batch: &WorkBatch,
+    error: Option<&str>,
+    unread: &[crate::types::MailboxMessage],
+) -> bool {
+    let Some(until) = error.and_then(|e| crate::crash_detection::quota_retry_at(e, now_ms())) else {
+        return false;
+    };
+    if ctx
+        .session
+        .work_coordinator()
+        .defer_quota_batch(batch, until)
+        .commit_result
+        != CommitResult::Committed
+    {
+        return true;
+    }
+    if let Err(error) = ctx.session.persist_quota(&ctx.slot_id, until).await {
+        warn!(team_id=%ctx.team_id, slot_id=%ctx.slot_id, %error,"could not persist quota cooldown");
+    }
+    let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+    let mut returned = 0;
+    for message in unread {
+        match ctx.session.return_quota_assignment(&ctx.slot_id, message).await {
+            Ok(true) => returned += 1,
+            Err(error) => {
+                warn!(team_id=%ctx.team_id, slot_id=%ctx.slot_id, %error, "could not requeue quota-limited assignment")
+            }
+            Ok(false) => {}
+        }
+    }
+    warn!(team_id=%ctx.team_id, slot_id=%ctx.slot_id, retry_at_ms=until, returned, "worker capacity limited");
+    if ctx
+        .session
+        .work_coordinator()
+        .mark_delivery_failure_notified(&ctx.slot_id)
+        && let Some(lead) = ctx.scheduler.find_lead_slot_id().await
+        && lead != ctx.slot_id
+    {
+        let content = format!(
+            "Worker {} is waiting for model capacity. Next retry (Unix ms): {until}. {returned} scheduler assignment(s) returned to the board. Other messages remain queued. For started work, inspect the worker's changes and last saved result, then hand off unfinished tasks to an available worker.",
+            ctx.slot_id
+        );
+        if let Err(error) = ctx
+            .session
+            .enqueue_worker_notice(
+                &lead,
+                &content,
+                "Worker waiting for model capacity",
+                WorkSource::DeliveryFailureNotification,
+            )
+            .await
+        {
+            warn!(team_id=%ctx.team_id, %error, "could not notify Lead of quota restriction");
+        }
+    }
+    if let Some(service) = ctx.session.service_upgrade() {
+        let _ = service.try_auto_dispatch_team(&ctx.team_id).await;
+    }
+    true
 }
 
 async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {

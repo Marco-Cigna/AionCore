@@ -189,7 +189,7 @@ pub fn build_wake_payload_with_extras(
     }
 
     if let Some(task) = extras.active_task
-        && (task.contract.is_some() || task.result_path.is_some() || task.kind.is_some())
+        && (task.contract.is_some() || task.result_path.is_some() || task.kind.is_some() || !task.blocked_by.is_empty())
     {
         payload.push_str(&format!(
             "## Active Task Contract (`{}`: {})\n\n",
@@ -206,6 +206,17 @@ pub fn build_wake_payload_with_extras(
         }
         if let Some(ref result_path) = task.result_path {
             payload.push_str(&format!("- Write detailed result to: `{result_path}`\n"));
+        }
+        for predecessor in tasks
+            .iter()
+            .filter(|p| p.status == crate::types::TaskStatus::Completed && task.blocked_by.contains(&p.id))
+        {
+            if let Some(path) = &predecessor.result_path {
+                payload.push_str(&format!(
+                    "- Predecessor result ({}): {} - {}\n",
+                    predecessor.id, predecessor.subject, path
+                ));
+            }
         }
         if let Some(ref contract) = task.contract {
             if let Some(ref objective) = contract.objective {

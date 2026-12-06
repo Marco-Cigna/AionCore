@@ -954,12 +954,18 @@ impl TeamSessionService {
         };
         let rows = self.repo.list_turn_usage(user_id, team_id, &query).await?;
         let clamped_limit = recent_limit.clamp(1, 500);
-        Ok(crate::usage::summarize_team_usage(
-            team_id,
-            &team.agents,
-            &rows,
-            clamped_limit,
-        ))
+        let mut summary = crate::usage::summarize_team_usage(team_id, &team.agents, &rows, clamped_limit);
+        if query.slot_id.is_none() && query.task_id.is_none() && query.since_ms.is_none() {
+            let (assignments, started, total_start_delay_ms, quota_incidents) =
+                self.repo.assignment_metrics(user_id, team_id).await?;
+            summary.scheduling = Some(aionui_api_types::TeamSchedulingMetrics {
+                assignments,
+                started,
+                total_start_delay_ms,
+                quota_incidents,
+            });
+        }
+        Ok(summary)
     }
 
     /// Reads the team's persisted efficiency settings (falling back to defaults).
@@ -2164,10 +2170,26 @@ impl TeamSessionService {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut notified = HashSet::new();
             loop {
                 interval.tick().await;
+                if let Err(error) = session.check_assignment_stalls(&mut notified).await {
+                    warn!(team_id=%session.team_id(), %error,"could not check stalled assignments");
+                }
                 let snapshot = session.work_coordinator().snapshot();
-                session.team_run_manager().publish_snapshot_update(&snapshot);
+                let mut expired = false;
+                for slot in &snapshot.slots {
+                    expired |= session.work_coordinator().clear_expired_quota(&slot.slot_id);
+                }
+                if expired && let Some(service) = session.service_upgrade() {
+                    let _ = service.try_auto_dispatch_team(session.team_id()).await;
+                }
+                let current = if expired {
+                    session.work_coordinator().snapshot()
+                } else {
+                    snapshot
+                };
+                session.team_run_manager().publish_snapshot_update(&current);
             }
         })
     }
@@ -4054,7 +4076,6 @@ impl TeamSessionService {
         if !settings.auto_dispatch || settings.paused {
             return Ok(0);
         }
-        let tasks = session.scheduler().list_tasks().await?;
         let agents = session.scheduler().list_agents().await;
         let active_locks: HashSet<String> = session
             .resource_locks()
@@ -4063,120 +4084,129 @@ impl TeamSessionService {
             .map(|lock| lock.resource)
             .collect();
 
-        let suspended_slots = session
-            .work_coordinator()
-            .snapshot()
+        let snapshot = session.work_coordinator().snapshot();
+        let suspended_slots = snapshot
             .slots
-            .into_iter()
+            .iter()
             .filter(|slot| {
                 slot.active_batch.is_none()
                     && (slot.state == crate::work_coordinator::SlotPhase::Paused
+                        || slot.quota_retry_at_ms.is_some()
                         || matches!(
                             slot.runtime_constraint,
                             crate::work_coordinator::RuntimeConstraint::Failed { .. }
                         ))
             })
-            .map(|slot| slot.slot_id)
+            .map(|slot| slot.slot_id.clone())
             .collect();
-        let assignments = crate::dispatcher::select_ready_dispatch_assignments_with_suspended_slots(
-            &tasks,
-            &agents,
-            &settings,
-            &active_locks,
-            &suspended_slots,
-        );
-        if assignments.is_empty() {
-            return Ok(0);
-        }
-
+        let mut unavailable: HashSet<String> = snapshot
+            .slots
+            .iter()
+            .filter(|s| {
+                s.quota_retry_at_ms.is_some()
+                    || s.active_batch.is_some()
+                    || s.queued_foreground_count + s.queued_background_count > 0
+                    || matches!(
+                        s.runtime_constraint,
+                        crate::work_coordinator::RuntimeConstraint::Removing { .. }
+                            | crate::work_coordinator::RuntimeConstraint::SessionStopped
+                    )
+            })
+            .map(|s| s.slot_id.clone())
+            .collect();
         let user_id = session.user_id().to_owned();
-        let lead_slot_id = session.scheduler().find_lead_slot_id().await;
         let mut dispatched = 0usize;
-        for assignment in assignments {
-            if session
-                .work_coordinator()
-                .slot_snapshot(&assignment.target_slot_id)
-                .is_some_and(|s| {
-                    s.active_batch.is_some() || s.queued_foreground_count > 0 || s.queued_background_count > 0
-                })
-            {
-                continue;
-            }
-
-            let updated_task = match session
-                .scheduler()
-                .claim_pending_task(&assignment.task_id, &assignment.target_slot_id)
-                .await
-            {
-                Ok(Some(task)) => task,
-                Ok(None) => {
-                    debug!(
-                        team_id,
-                        task_id = %assignment.task_id,
-                        "auto-dispatch skipped task already claimed, assigned, or no longer pending"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    warn!(team_id, task_id = %assignment.task_id, %error, "auto-dispatch task claim failed");
-                    continue;
-                }
-            };
-
-            if let Some(agent) = agents.iter().find(|a| a.slot_id == assignment.target_slot_id) {
-                self.apply_routed_worker_settings(&user_id, team_id, agent, &assignment)
-                    .await;
-            }
-
-            let notice = format!(
-                "📋 Auto-dispatched task (#{}): {}{}",
-                updated_task.id,
-                updated_task.subject,
-                updated_task
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                    .map(|d| format!("\n\n{d}"))
-                    .unwrap_or_default()
+        'replan: loop {
+            let tasks = session.scheduler().list_tasks().await?;
+            let candidates = agents
+                .iter()
+                .filter(|agent| !unavailable.contains(&agent.slot_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            let assignments = crate::dispatcher::select_ready_dispatch_assignments_with_suspended_slots(
+                &tasks,
+                &candidates,
+                &settings,
+                &active_locks,
+                &suspended_slots,
             );
-            let deliver_res = if let Some(ref lead) = lead_slot_id {
-                session
-                    .send_agent_message_from_agent(lead, &assignment.target_slot_id, &notice, None)
-                    .await
-                    .map(|_| ())
-            } else {
-                session
-                    .enqueue_check_completion(&assignment.target_slot_id, &notice, "Auto-dispatched task")
-                    .await
-            };
-            if let Err(error) = deliver_res {
-                // Hand the task back so a later pass can offer it again; it was
-                // never delivered, so this cannot produce a duplicate.
-                let released = session
-                    .scheduler()
-                    .release_task_claim(&assignment.task_id, &assignment.target_slot_id)
-                    .await
-                    .unwrap_or(false);
-                warn!(
+            for assignment in assignments {
+                // Reserve each candidate for at most one attempt in this pass,
+                // including slots which acquired unrelated work since our snapshot.
+                unavailable.insert(assignment.target_slot_id.clone());
+                let _publication = session.lock_assignment_publication(&assignment.target_slot_id).await;
+                if session
+                    .work_coordinator()
+                    .slot_snapshot(&assignment.target_slot_id)
+                    .is_some_and(|s| {
+                        s.quota_retry_at_ms.is_some()
+                            || s.active_batch.is_some()
+                            || s.queued_foreground_count + s.queued_background_count > 0
+                            || s.state == crate::work_coordinator::SlotPhase::Paused
+                    })
+                {
+                    continue 'replan;
+                }
+                let task = tasks
+                    .iter()
+                    .find(|task| task.id == assignment.task_id)
+                    .expect("planned task exists");
+                let notice = format!(
+                    "Task #{}: {}\n{}\nInspect any existing changes and check results before resuming. Record verification and unresolved issues in the task result.",
+                    task.id,
+                    task.subject,
+                    task.description.as_deref().unwrap_or_default()
+                );
+
+                if !Self::auto_dispatch_enabled(&session) {
+                    break 'replan;
+                }
+                let receipt = aionui_db::models::MailboxMessageRow {
+                    id: generate_id(),
+                    team_id: team_id.to_owned(),
+                    to_agent_id: assignment.target_slot_id.clone(),
+                    from_agent_id: "system".to_owned(),
+                    msg_type: "message".to_owned(),
+                    content: notice,
+                    summary: Some(format!("task-assignment/{}", task.id)),
+                    read: false,
+                    files: None,
+                    created_at: now_ms(),
+                };
+                if !self.repo.claim_with_receipt(&user_id, &task.id, &receipt).await? {
+                    continue 'replan;
+                }
+                if let Some(agent) = agents.iter().find(|a| a.slot_id == assignment.target_slot_id) {
+                    self.apply_routed_worker_settings(&user_id, team_id, agent, &assignment)
+                        .await;
+                }
+                session.team_event_emitter().broadcast_mailbox_changed(
+                    mailbox_row_to_response(&receipt),
+                    aionui_api_types::TeamMailboxChange::Created,
+                );
+                session.task_board().reload_and_broadcast(team_id, &task.id).await?;
+                if let Err(error) = session.enqueue_assignment(&receipt.to_agent_id, &receipt.id).await {
+                    warn!(team_id, task_id=%task.id, slot_id=%receipt.to_agent_id, %error, "assignment delivery failed");
+                    if self
+                        .repo
+                        .return_assignment(&user_id, team_id, &receipt.to_agent_id, &task.id, &receipt.id)
+                        .await?
+                    {
+                        session.task_board().reload_and_broadcast(team_id, &task.id).await?;
+                    }
+                    continue 'replan;
+                }
+                dispatched += 1;
+                info!(
                     team_id,
                     task_id = %assignment.task_id,
                     slot_id = %assignment.target_slot_id,
-                    released,
-                    %error,
-                    "auto-dispatch worker wake failed"
+                    routed_models = ?assignment.routed_models,
+                    routed_effort = ?assignment.routed_effort,
+                    "auto-dispatched ready task to idle worker"
                 );
-                continue;
             }
-            dispatched += 1;
-            info!(
-                team_id,
-                task_id = %assignment.task_id,
-                slot_id = %assignment.target_slot_id,
-                routed_models = ?assignment.routed_models,
-                routed_effort = ?assignment.routed_effort,
-                "auto-dispatched ready task to idle worker"
-            );
+            break;
         }
         Ok(dispatched)
     }
@@ -4502,6 +4532,20 @@ impl TeamSessionService {
                 .await
             {
                 warn!(team_id, slot_id = %lead_slot_id, %error, "lead switch could not update the live roster");
+            }
+            if previous_backend != new_backend || previous_model != new_model {
+                sess.work_coordinator().clear_quota_before(&lead_slot_id, i64::MAX);
+                for (slot, backend, model, until) in self
+                    .repo
+                    .active_capacity_windows(user_id, team_id)
+                    .await
+                    .unwrap_or_default()
+                {
+                    if slot == lead_slot_id && backend == new_backend && model == new_model {
+                        sess.work_coordinator()
+                            .restore_quota(&slot, aionui_api_types::TeamRunTargetRole::Lead, until);
+                    }
+                }
             }
             sess.clear_wake_board_snapshot(&lead_slot_id);
             sess.clear_delivery_failure_notified(&lead_slot_id);

@@ -276,6 +276,8 @@ impl TeamRunManager {
             .active_turn_started_at_ms
             .map(|started_at| now_ms().saturating_sub(started_at).max(0) as u64);
         TeamSlotWorkPayload {
+            quota_retry_at_ms: slot.quota_retry_at_ms,
+            idle_since_ms: slot.idle_since_ms,
             slot_id: slot.slot_id.clone(),
             role: slot.role.clone(),
             state: match slot.state {

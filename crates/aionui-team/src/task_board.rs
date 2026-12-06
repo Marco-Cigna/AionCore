@@ -226,7 +226,7 @@ impl TaskBoard {
         Ok(true)
     }
 
-    async fn reload_and_broadcast(&self, team_id: &str, task_id: &str) -> Result<TeamTask, TeamError> {
+    pub(crate) async fn reload_and_broadcast(&self, team_id: &str, task_id: &str) -> Result<TeamTask, TeamError> {
         let row = self
             .repo
             .find_task_by_id(&self.user_id, team_id, task_id)

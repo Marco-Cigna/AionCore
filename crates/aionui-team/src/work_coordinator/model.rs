@@ -20,6 +20,7 @@ pub(crate) enum DeliveryOutcome {
     /// Delivery was not attempted, or it succeeded — the messages did not burn a
     /// retry. Clears their counters so a later genuine failure starts from zero.
     NotFailed,
+    QuotaLimited(i64),
     /// Delivery was attempted and failed. Increments each claimed message's
     /// counter and reports the ones that have now exhausted
     /// `MAX_MESSAGE_DELIVERY_FAILURES`, whose slot is then paused.
@@ -238,6 +239,8 @@ pub(crate) struct EnqueueCommit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotWorkSnapshot {
+    pub(crate) quota_retry_at_ms: Option<i64>,
+    pub(crate) idle_since_ms: Option<i64>,
     pub(crate) slot_id: String,
     pub(crate) role: TeamRunTargetRole,
     pub(crate) state: SlotPhase,

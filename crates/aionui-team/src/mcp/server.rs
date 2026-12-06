@@ -1976,6 +1976,8 @@ mod tests {
         let response = build_send_message_queued_response(vec![AgentMessageQueueResult {
             team_run_id: Some("run-1".into()),
             target: TeamSlotWorkPayload {
+                quota_retry_at_ms: None,
+                idle_since_ms: None,
                 slot_id: "worker-1".into(),
                 role: TeamRunTargetRole::Teammate,
                 state: TeamSlotWorkState::Queued,

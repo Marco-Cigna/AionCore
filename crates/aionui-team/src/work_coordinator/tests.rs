@@ -1326,3 +1326,33 @@ fn pending_highest_priority_detects_background_only_vs_higher_priority() {
         Some(WorkPriority::Directed)
     );
 }
+
+#[test]
+fn quota_wait_preserves_unread_work_and_fences_expired_attempts() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::TaskAssignment, "receipt");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("expected assignment")
+    };
+    let until = aionui_common::now_ms() + 60_000;
+    assert_eq!(
+        coordinator.defer_quota_batch(&batch, until).commit_result,
+        CommitResult::Committed
+    );
+    assert_eq!(
+        coordinator.fail_batch(&batch, "late_failure").commit_result,
+        CommitResult::StaleOwner
+    );
+    coordinator.reconcile_mailbox("lead-1", &["receipt".into()], TeamRunTargetRole::Lead);
+    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+    assert_eq!(
+        coordinator.slot_snapshot("lead-1").unwrap().quota_retry_at_ms,
+        Some(until)
+    );
+    coordinator.restore_quota("lead-1", TeamRunTargetRole::Lead, aionui_common::now_ms() - 1);
+    let ReconcileDecision::Claim(retry) = coordinator.next("lead-1") else {
+        panic!("expected preserved receipt")
+    };
+    assert_eq!(retry.mailbox_message_ids, vec!["receipt"]);
+}

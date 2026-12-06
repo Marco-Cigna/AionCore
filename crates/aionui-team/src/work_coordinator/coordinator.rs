@@ -33,6 +33,8 @@ pub(super) struct SlotState {
     pub(super) background: VecDeque<String>,
     pub(super) active: Option<ActiveBatch>,
     pub(super) paused: bool,
+    pub(super) quota_retry_at_ms: Option<i64>,
+    pub(super) idle_since_ms: i64,
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
@@ -55,6 +57,8 @@ impl SlotState {
             background: VecDeque::new(),
             active: None,
             paused: false,
+            quota_retry_at_ms: None,
+            idle_since_ms: now_ms(),
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
@@ -464,7 +468,7 @@ impl SlotWorkCoordinator {
         if !matches!(slot.runtime_constraint, RuntimeConstraint::Ready) {
             return ReconcileDecision::Blocked(slot.runtime_constraint.clone());
         }
-        if slot.paused {
+        if slot.paused || slot.quota_retry_at_ms.is_some_and(|at| at > now_ms()) {
             return ReconcileDecision::Quiescent;
         }
 
@@ -837,6 +841,7 @@ impl SlotWorkCoordinator {
             slot.remove_queued(intent_id);
         }
         slot.active = None;
+        slot.idle_since_ms = now_ms();
         slot.delivery_failure_notified = false;
         for message_id in &ack_message_ids {
             slot.delivery_failure_counts.remove(message_id);
@@ -861,6 +866,50 @@ impl SlotWorkCoordinator {
             ack_message_ids,
             team_run_ids,
         }
+    }
+
+    pub(crate) fn restore_quota(&self, slot_id: &str, role: TeamRunTargetRole, until: i64) {
+        let mut state = self.lock_state();
+        let slot = state
+            .slots
+            .entry(slot_id.into())
+            .or_insert_with(|| SlotState::new(role));
+        slot.quota_retry_at_ms = Some(until);
+        let snapshot = Self::slot_snapshot_locked(&state, slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(snapshot);
+    }
+
+    pub(crate) fn clear_expired_quota(&self, slot_id: &str) -> bool {
+        self.clear_quota_before(slot_id, now_ms())
+    }
+
+    pub(crate) fn clear_quota_before(&self, slot_id: &str, deadline: i64) -> bool {
+        let mut state = self.lock_state();
+        let Some(slot) = state.slots.get_mut(slot_id) else {
+            return false;
+        };
+        if !slot.quota_retry_at_ms.is_some_and(|at| at <= deadline) {
+            return false;
+        }
+        slot.quota_retry_at_ms = None;
+        slot.delivery_failure_notified = false;
+        slot.idle_since_ms = now_ms();
+        let snapshot = Self::slot_snapshot_locked(&state, slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(snapshot);
+        true
+    }
+
+    pub(crate) fn defer_quota_batch(&self, batch: &WorkBatch, until: i64) -> BatchFailureResult {
+        self.terminalize_batch(
+            batch,
+            WorkIntentState::Failed {
+                classification: "model_quota",
+            },
+            "model_quota",
+            DeliveryOutcome::QuotaLimited(until),
+        )
     }
 
     pub(crate) fn fail_batch(&self, batch: &WorkBatch, classification: &'static str) -> BatchFailureResult {
@@ -1537,7 +1586,11 @@ impl SlotWorkCoordinator {
         slot.active = None;
         let mut exhausted_message_ids = Vec::new();
         let mut retry_attempt: u8 = 0;
+        slot.idle_since_ms = now_ms();
         match delivery {
+            DeliveryOutcome::QuotaLimited(until) => {
+                slot.quota_retry_at_ms = Some(until);
+            }
             DeliveryOutcome::NotFailed => {
                 for message_id in &batch.mailbox_message_ids {
                     slot.delivery_failure_counts.remove(message_id);

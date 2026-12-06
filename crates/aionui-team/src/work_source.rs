@@ -23,6 +23,8 @@ pub(crate) enum WorkSource {
     IdleNotification,
     InterruptedNotification,
     ShutdownRejected,
+    TaskAssignment,
+    CheckCompleted,
     RecoveryDrain,
 }
 
@@ -39,6 +41,8 @@ impl WorkSource {
             Self::IdleNotification => "Lead woke after workers settled.",
             Self::InterruptedNotification => "Lead woke after a worker was interrupted.",
             Self::ShutdownRejected => "Lead woke after a shutdown was declined.",
+            Self::TaskAssignment => "A task was assigned.",
+            Self::CheckCompleted => "A check finished.",
             Self::RecoveryDrain => "Lead woke to recover queued work.",
             Self::UserMessage | Self::UserCommand | Self::UserIntervention | Self::LeadIntervention => return None,
         })
@@ -50,13 +54,14 @@ impl WorkSource {
                 WorkPriority::Foreground
             }
             Self::McpShutdownRequest | Self::ShutdownRejected => WorkPriority::Control,
-            Self::McpSendMessage => WorkPriority::Directed,
+            Self::TaskAssignment | Self::McpSendMessage => WorkPriority::Directed,
             Self::SpawnWelcome
             | Self::TeamMembershipChanged
             | Self::SpawnAttachFailure
             | Self::DeliveryFailureNotification
             | Self::IdleNotification
             | Self::InterruptedNotification
+            | Self::CheckCompleted
             | Self::RecoveryDrain => WorkPriority::Background,
         }
     }
@@ -82,6 +87,8 @@ impl WorkSource {
                 | Self::DeliveryFailureNotification
                 | Self::InterruptedNotification
                 | Self::ShutdownRejected
+                | Self::TaskAssignment
+                | Self::CheckCompleted
                 | Self::RecoveryDrain
         )
     }
@@ -103,6 +110,8 @@ impl fmt::Display for WorkSource {
             Self::IdleNotification => "idle_notification",
             Self::InterruptedNotification => "interrupted_notification",
             Self::ShutdownRejected => "shutdown_rejected",
+            Self::TaskAssignment => "task_assignment",
+            Self::CheckCompleted => "check_completed",
             Self::RecoveryDrain => "recovery_drain",
         };
         formatter.write_str(value)

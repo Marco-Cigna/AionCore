@@ -411,6 +411,10 @@ pub enum TeamMessageEnqueueStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamSlotWorkPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_retry_at_ms: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since_ms: Option<TimestampMs>,
     pub slot_id: String,
     pub role: TeamRunTargetRole,
     pub state: TeamSlotWorkState,
@@ -1106,9 +1110,19 @@ pub struct TeamTaskUsageSummary {
     pub totals: TeamUsageAggregate,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamSchedulingMetrics {
+    pub assignments: i64,
+    pub started: i64,
+    pub total_start_delay_ms: i64,
+    pub quota_incidents: i64,
+}
+
 /// Response for `GET /api/teams/{id}/usage`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamUsageSummaryResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<TeamSchedulingMetrics>,
     pub team_id: String,
     pub totals: TeamUsageAggregate,
     pub by_member: Vec<TeamMemberUsageSummary>,
@@ -2288,6 +2302,8 @@ mod tests {
 
     fn active_slot_work() -> TeamSlotWorkPayload {
         TeamSlotWorkPayload {
+            quota_retry_at_ms: None,
+            idle_since_ms: None,
             slot_id: "lead-1".into(),
             role: TeamRunTargetRole::Lead,
             state: TeamSlotWorkState::Running,

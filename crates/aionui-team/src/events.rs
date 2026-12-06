@@ -451,6 +451,8 @@ mod tests {
         emitter.broadcast_slot_work(aionui_api_types::TeamSlotWorkChangedPayload {
             team_id: "team-1".into(),
             slot_work: aionui_api_types::TeamSlotWorkPayload {
+                quota_retry_at_ms: None,
+                idle_since_ms: None,
                 slot_id: "lead-1".into(),
                 role: aionui_api_types::TeamRunTargetRole::Lead,
                 state: aionui_api_types::TeamSlotWorkState::Idle,
@@ -488,6 +490,8 @@ mod tests {
         emitter.broadcast_slot_work(aionui_api_types::TeamSlotWorkChangedPayload {
             team_id: "team-1".into(),
             slot_work: aionui_api_types::TeamSlotWorkPayload {
+                quota_retry_at_ms: None,
+                idle_since_ms: None,
                 slot_id: "lead-1".into(),
                 role: aionui_api_types::TeamRunTargetRole::Lead,
                 state: aionui_api_types::TeamSlotWorkState::Running,

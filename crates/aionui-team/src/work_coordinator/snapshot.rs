@@ -120,13 +120,14 @@ impl SlotWorkCoordinator {
         let active_batch = slot.active.as_ref().map(|active| active.batch.clone());
         let active_turn_id = slot.active.as_ref().and_then(|active| active.turn_id.clone());
         let active_turn_started_at_ms = slot.active.as_ref().and_then(|active| active.started_at_ms);
+        let quota_retry_at_ms = slot.quota_retry_at_ms.filter(|at| *at > aionui_common::now_ms());
         let state_phase = if slot.paused {
             SlotPhase::Paused
         } else if active_turn_id.is_some() {
             SlotPhase::Running
         } else if active_batch.is_some() {
             SlotPhase::Starting
-        } else if !matches!(slot.runtime_constraint, RuntimeConstraint::Ready) {
+        } else if quota_retry_at_ms.is_some() || !matches!(slot.runtime_constraint, RuntimeConstraint::Ready) {
             SlotPhase::Blocked
         } else if slot.queued_ids().next().is_some() {
             SlotPhase::Queued
@@ -145,6 +146,8 @@ impl SlotWorkCoordinator {
                 })
             });
         Some(SlotWorkSnapshot {
+            quota_retry_at_ms,
+            idle_since_ms: (state_phase == SlotPhase::Idle).then_some(slot.idle_since_ms),
             slot_id: slot_id.to_owned(),
             role: slot.role.clone(),
             state: state_phase,

@@ -82,3 +82,9 @@
 | `TeamNotFound` / `AgentNotFound` | 404 |
 | `SessionNotFound` | 404 |
 | `InvalidRequest` | 400 |
+
+## Team scheduling telemetry
+
+Live slot snapshots expose optional `quota_retry_at_ms` and `idle_since_ms` timestamps in Unix milliseconds. A provider cooldown prevents new turns on the affected configuration. An unstarted automatic assignment can return to the ready queue. Started work keeps its owner so the Lead can check partial results before handing it off. User-directed messages stay in the mailbox.
+
+The unfiltered team usage response includes an optional `scheduling` object. `assignments` counts automatic assignment attempts, `started` counts attempts that reached turn start, and `total_start_delay_ms` sums their wait. `quota_incidents` counts recorded slot capacity windows. Historical tasks created before this telemetry have no assignment samples.

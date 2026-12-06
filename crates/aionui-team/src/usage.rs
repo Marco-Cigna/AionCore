@@ -202,6 +202,7 @@ pub fn summarize_team_usage(
         .collect();
 
     TeamUsageSummaryResponse {
+        scheduling: None,
         team_id: team_id.to_owned(),
         totals: totals.finish(),
         by_member,

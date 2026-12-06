@@ -267,6 +267,69 @@ pub trait ITeamRepository: Send + Sync {
         Ok(true)
     }
 
+    /// Atomically persist a claim and the worker's receipt. SQLite implements
+    /// this as a transaction. The fallback serves in-memory repositories.
+    async fn claim_with_receipt(&self, user: &str, task: &str, receipt: &MailboxMessageRow) -> Result<bool, DbError> {
+        if !self
+            .claim_pending_task(user, &receipt.team_id, task, &receipt.to_agent_id)
+            .await?
+        {
+            return Ok(false);
+        }
+        if let Err(error) = self.write_message(user, receipt).await {
+            self.release_task_claim(user, &receipt.team_id, task, &receipt.to_agent_id)
+                .await?;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Release only this exact attempt, atomically retiring its unread receipt.
+    /// Repositories without attempt fencing leave ownership intact.
+    async fn return_assignment(
+        &self,
+        _user: &str,
+        _team: &str,
+        _slot: &str,
+        _task: &str,
+        _receipt: &str,
+    ) -> Result<bool, DbError> {
+        Ok(false)
+    }
+
+    async fn record_assignment_start(&self, _user: &str, _team: &str, _receipt: &str, _at: i64) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn stalled_receipts(
+        &self,
+        _user: &str,
+        _team: &str,
+        _before: i64,
+    ) -> Result<Vec<(String, String, String)>, DbError> {
+        Ok(vec![])
+    }
+    async fn record_capacity_window(
+        &self,
+        _user: &str,
+        _team: &str,
+        _slot: &str,
+        _backend: &str,
+        _model: &str,
+        _until: i64,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn active_capacity_windows(
+        &self,
+        _user: &str,
+        _team: &str,
+    ) -> Result<Vec<(String, String, String, i64)>, DbError> {
+        Ok(vec![])
+    }
+    async fn assignment_metrics(&self, _user: &str, _team: &str) -> Result<(i64, i64, i64, i64), DbError> {
+        Ok((0, 0, 0, 0))
+    }
+
     /// Undoes [`Self::claim_pending_task`] when the claimed worker could not be
     /// notified: returns the task to `pending` and clears the owner, but only
     /// while it is still `in_progress` and owned by `owner`.

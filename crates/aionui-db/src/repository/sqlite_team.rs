@@ -815,6 +815,149 @@ impl ITeamRepository for SqliteTeamRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn claim_with_receipt(&self, user: &str, task: &str, receipt: &MailboxMessageRow) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE team_tasks SET status='in_progress', owner=?, dispatch_attempt=?, updated_at=?
+            WHERE team_id=? AND id=? AND status='pending' AND COALESCE(owner,'')=''
+            AND EXISTS (SELECT 1 FROM teams WHERE id=team_tasks.team_id AND user_id=?)",
+        )
+        .bind(&receipt.to_agent_id)
+        .bind(&receipt.id)
+        .bind(receipt.created_at)
+        .bind(&receipt.team_id)
+        .bind(task)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO mailbox(id,team_id,to_agent_id,from_agent_id,type,content,summary,read,created_at)
+            VALUES(?,?,?,'system','message',?,?,0,?)",
+        )
+        .bind(&receipt.id)
+        .bind(&receipt.team_id)
+        .bind(&receipt.to_agent_id)
+        .bind(&receipt.content)
+        .bind(&receipt.summary)
+        .bind(receipt.created_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO team_dispatch_attempts(id,team_id,task_id,slot_id,assigned_at) VALUES(?,?,?,?,?)")
+            .bind(&receipt.id)
+            .bind(&receipt.team_id)
+            .bind(task)
+            .bind(&receipt.to_agent_id)
+            .bind(receipt.created_at)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn return_assignment(
+        &self,
+        user: &str,
+        team: &str,
+        slot: &str,
+        task: &str,
+        receipt: &str,
+    ) -> Result<bool, DbError> {
+        // The trigger retires the old mailbox receipt in the same transaction.
+        let updated = sqlx::query(
+            "UPDATE team_tasks SET owner=NULL,status='pending',updated_at=?
+            WHERE team_id=? AND id=? AND owner=? AND status='in_progress' AND dispatch_attempt=?
+            AND EXISTS (SELECT 1 FROM team_dispatch_attempts a WHERE a.id=team_tasks.dispatch_attempt AND a.started_at IS NULL)
+            AND EXISTS (SELECT 1 FROM teams WHERE id=team_tasks.team_id AND user_id=?)",
+        )
+        .bind(now_ms())
+        .bind(team)
+        .bind(task)
+        .bind(slot)
+        .bind(receipt)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    async fn record_assignment_start(&self, user: &str, team: &str, receipt: &str, at: i64) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE team_dispatch_attempts SET started_at=? WHERE id=? AND team_id=? AND started_at IS NULL
+            AND finished_at IS NULL AND EXISTS(SELECT 1 FROM teams WHERE id=? AND user_id=?)",
+        )
+        .bind(at)
+        .bind(receipt)
+        .bind(team)
+        .bind(team)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+    async fn stalled_receipts(
+        &self,
+        user: &str,
+        team: &str,
+        before: i64,
+    ) -> Result<Vec<(String, String, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT a.id,a.task_id,a.slot_id FROM team_dispatch_attempts a JOIN teams t ON t.id=a.team_id
+            JOIN team_tasks k ON k.team_id=a.team_id AND k.id=a.task_id AND k.dispatch_attempt=a.id
+            WHERE t.user_id=? AND t.id=? AND a.finished_at IS NULL AND a.assigned_at<=?
+            AND MAX(k.updated_at, COALESCE(a.started_at,a.assigned_at))<=?
+            ORDER BY a.assigned_at,a.id",
+        )
+        .bind(user)
+        .bind(team)
+        .bind(before)
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+    async fn record_capacity_window(
+        &self,
+        user: &str,
+        team: &str,
+        slot: &str,
+        backend: &str,
+        model: &str,
+        until: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO team_capacity_windows(team_id,slot_id,backend,model,blocked_at,retry_at)
+            SELECT id,?,?,?,?,? FROM teams WHERE id=? AND user_id=?
+            ON CONFLICT(team_id,slot_id,blocked_at) DO UPDATE SET retry_at=MAX(retry_at,excluded.retry_at)",
+        )
+        .bind(slot)
+        .bind(backend)
+        .bind(model)
+        .bind(now_ms())
+        .bind(until)
+        .bind(team)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+    async fn active_capacity_windows(
+        &self,
+        user: &str,
+        team: &str,
+    ) -> Result<Vec<(String, String, String, i64)>, DbError> {
+        Ok(sqlx::query_as("SELECT w.slot_id,w.backend,w.model,MAX(w.retry_at) FROM team_capacity_windows w JOIN teams t ON t.id=w.team_id
+            WHERE t.id=? AND t.user_id=? AND w.retry_at>? GROUP BY w.slot_id,w.backend,w.model")
+            .bind(team).bind(user).bind(now_ms()).fetch_all(&self.pool).await?)
+    }
+    async fn assignment_metrics(&self, user: &str, team: &str) -> Result<(i64, i64, i64, i64), DbError> {
+        Ok(sqlx::query_as("SELECT COUNT(a.id),COUNT(a.started_at),COALESCE(SUM(MAX(0,a.started_at-a.assigned_at)),0),
+            (SELECT COUNT(*) FROM team_capacity_windows WHERE team_id=t.id)
+            FROM teams t LEFT JOIN team_dispatch_attempts a ON a.team_id=t.id WHERE t.id=? AND t.user_id=? GROUP BY t.id")
+            .bind(team).bind(user).fetch_optional(&self.pool).await?.unwrap_or_default())
+    }
+
     async fn release_task_claim(
         &self,
         user_id: &str,

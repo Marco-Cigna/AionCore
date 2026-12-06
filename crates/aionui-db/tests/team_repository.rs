@@ -1443,3 +1443,88 @@ async fn release_task_claim_returns_task_to_unowned_pending_only_for_claimant() 
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn dispatch_receipt_is_atomic_and_only_its_current_owner_can_return_it() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t", "Team")).await.unwrap();
+    repo.create_task(DEFAULT_USER_ID, &make_task("a", "t", "Implement"))
+        .await
+        .unwrap();
+    let mut receipt = make_mailbox_msg("try-1", "t", "worker", "system", "message");
+    receipt.summary = Some("task-assignment/a".into());
+    assert!(repo.claim_with_receipt(DEFAULT_USER_ID, "a", &receipt).await.unwrap());
+    assert!(!repo.claim_with_receipt(DEFAULT_USER_ID, "a", &receipt).await.unwrap());
+    assert!(
+        !repo
+            .return_assignment("other", "t", "worker", "a", "try-1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.return_assignment(DEFAULT_USER_ID, "t", "worker", "a", "try-1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.peek_unread(DEFAULT_USER_ID, "t", "worker")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Duplicate receipt insertion must roll back the task claim too.
+    assert!(repo.claim_with_receipt(DEFAULT_USER_ID, "a", &receipt).await.is_err());
+    receipt.id = "try-2".into();
+    assert!(repo.claim_with_receipt(DEFAULT_USER_ID, "a", &receipt).await.unwrap());
+    assert!(
+        !repo
+            .return_assignment(DEFAULT_USER_ID, "t", "worker", "a", "try-1")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.stalled_receipts(DEFAULT_USER_ID, "t", i64::MAX).await.unwrap(),
+        vec![("try-2".into(), "a".into(), "worker".into())]
+    );
+    repo.record_assignment_start(DEFAULT_USER_ID, "t", "try-2", receipt.created_at + 30)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.assignment_metrics(DEFAULT_USER_ID, "t").await.unwrap(),
+        (2, 1, 30, 0)
+    );
+    assert!(
+        !repo
+            .return_assignment(DEFAULT_USER_ID, "t", "worker", "a", "try-2")
+            .await
+            .unwrap(),
+        "a started assignment needs a handoff"
+    );
+    assert_eq!(
+        repo.stalled_receipts(DEFAULT_USER_ID, "t", i64::MAX)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn quota_windows_are_scoped_to_the_team_owner_and_expire() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t", "Team")).await.unwrap();
+    let until = now_ms() + 60_000;
+    repo.record_capacity_window(DEFAULT_USER_ID, "t", "w", "model-backend", "standard", until)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.active_capacity_windows(DEFAULT_USER_ID, "t").await.unwrap(),
+        vec![("w".into(), "model-backend".into(), "standard".into(), until)]
+    );
+    assert!(
+        repo.active_capacity_windows("another-user", "t")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

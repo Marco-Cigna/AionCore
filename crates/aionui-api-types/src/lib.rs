@@ -215,11 +215,11 @@ pub use team::{
     TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamMcpRuntimeConfig, TeamMcpSelection,
     TeamMemberUsageSummary, TeamMessageEnqueueStatus, TeamPauseStateResponse, TeamQueuedPolicy, TeamResourceLockStatus,
     TeamResponse, TeamRoleTemplate, TeamRunAckResponse, TeamRunPayload, TeamRunSource, TeamRunStateResponse,
-    TeamRunStatus, TeamRunTargetRole, TeamRuntimeSeed, TeamSendMessageQueuedResponse, TeamSessionBinding,
-    TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamSleepAgentResponse, TeamSlotBlockedReason,
-    TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange, TeamTaskChangedPayload,
-    TeamTaskClass, TeamTaskContract, TeamTaskKind, TeamTaskResponse, TeamTaskResultResponse, TeamTaskUsageSummary,
-    TeamTurnUsageRecord, TeamUsageAggregate, TeamUsageSummaryResponse, TeammateMessagePayload,
+    TeamRunStatus, TeamRunTargetRole, TeamRuntimeSeed, TeamSchedulingMetrics, TeamSendMessageQueuedResponse,
+    TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamSleepAgentResponse,
+    TeamSlotBlockedReason, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange,
+    TeamTaskChangedPayload, TeamTaskClass, TeamTaskContract, TeamTaskKind, TeamTaskResponse, TeamTaskResultResponse,
+    TeamTaskUsageSummary, TeamTurnUsageRecord, TeamUsageAggregate, TeamUsageSummaryResponse, TeammateMessagePayload,
     UpdateTeamEfficiencySettingsRequest, assistant_mcp_binding_fingerprint,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};

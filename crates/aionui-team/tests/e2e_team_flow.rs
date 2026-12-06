@@ -189,6 +189,7 @@ impl AgentTurnExecutionPort for SkippedBusyTurnPort {
 
 #[derive(Default)]
 struct StartedThenFailedTurnPort {
+    failure_message: Option<String>,
     requests: Arc<Mutex<Vec<AgentTurnRequest>>>,
 }
 
@@ -226,7 +227,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
-            error_message: None,
+            error_message: (attempt == 1).then(|| self.failure_message.clone()).flatten(),
             usage: None,
         })
     }
@@ -1907,6 +1908,32 @@ async fn failed_started_turn_preserves_unread_and_retries_successfully() {
     } = &requests[1].source;
     assert_eq!(retry_ids, first_ids, "the retry must deliver the same mailbox message");
 
+    session.stop();
+}
+
+#[tokio::test]
+async fn provider_quota_preserves_user_work_until_retry() {
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let port = Arc::new(StartedThenFailedTurnPort {
+        failure_message: Some("HTTP 429 Retry-After: 1".into()),
+        ..Default::default()
+    });
+    let requests = port.requests();
+    let session = setup_session_with_runtime_ports(port, Arc::new(NoopCancellationPort), broadcaster.clone()).await;
+    session.send_message("first request", None).await.unwrap();
+    wait_for_event(&broadcaster, "team.runFailed").await;
+    session
+        .send_message("another request during cooldown", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        session.mailbox().peek_unread("e2e-team", "lead-1").await.unwrap().len(),
+        2
+    );
+    wait_for_turn_request_count(&requests, 2).await;
+    wait_for_unread_count(&session, "lead-1", 0).await;
     session.stop();
 }
 
