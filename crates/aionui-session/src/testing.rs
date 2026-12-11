@@ -190,7 +190,7 @@ impl FakeAgentIo {
 
     /// A per-segment release handle usable AFTER the fake is moved into a backend.
     /// Each call adds one permit (releases one segment).
-    pub fn segment_releaser(&self) -> impl Fn() + Send + Sync + 'static {
+    pub fn segment_releaser(&self) -> impl Fn() + Send + Sync + 'static + use<> {
         let gate = Arc::clone(&self.segment_gate);
         move || gate.add_permits(1)
     }

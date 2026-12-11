@@ -154,7 +154,6 @@ impl BackendConnection for CodexConnection {
             matches!(&spec, SessionSpec::Fresh { .. }),
             Arc::new(SpawnedTitleIo::new(self.spawner.clone(), title_cmd)),
         ));
-        title_gen.set_model(config.model.clone());
         let mut backend =
             CodexSessionBackend::spawn_with_wake(logical_id, io, wake, config.idle_ttl_ms, title_gen).await;
         // Report a codex whose version differs from the release AionUi verified.
@@ -162,25 +161,6 @@ impl BackendConnection for CodexConnection {
         // situation agy has always been in. Placed here rather than at the two
         // return sites so the reconcile path cannot skip it.
         backend.spawn_version_check();
-        // Seed the current model (M1): the backend tracks it from the start so the
-        // model selector's current value and a subsequent SetModel are consistent.
-        // OPTIMISTIC seed: the model is not actually bound at thread/start
-        // (codex-model-gating). `reconcile_codex_model` clears this back to None if the
-        // requested model turns out NOT to be in the discovered catalog, so a stale
-        // picker default never poisons every turn. (Feature 012 removed the old
-        // collaborationMode dependency: SetMode now uses the permissions channel and
-        // needs no current_model — this seed is purely for the model axis.)
-        if let Some(model) = &config.model {
-            *backend.current_model.lock().await = Some(model.clone());
-        }
-        // GAP-D: also seed the immutable capabilities SNAPSHOT's current_model /
-        // current_mode from config (parity with claude_conn, which does this at
-        // spawn). Without this `capabilities().current_model` stays None even with a
-        // known config.model. (The live `current_model` Mutex above is for building
-        // collaborationMode; the snapshot is what the conversation reads to render
-        // the model/mode selector. SetModel/SetMode updates flow via ConfigChanged,
-        // not by mutating this open-time snapshot — §5.5.)
-        backend.capabilities.current_model = config.model.clone();
         // Present the current mode in the SAME value space as the catalog (frontend-facing
         // legacy bare token). `config.mode` can arrive in ANY accepted vocabulary — the
         // #608 canonical id `agent-full-access` (what `normalize_requested_mode` yields
@@ -221,7 +201,7 @@ impl BackendConnection for CodexConnection {
         // aion-probe transcripts in protocols/verification fixtures):
         //   initialize{clientInfo} → thread/start{approvalPolicy,sandbox,cwd}
         //   (Fresh; NO model — applied later via a validated SetModel, see
-        //   reconcile_codex_model) | thread/resume{threadId}. The threadId comes back BOTH in the
+        //   set_model) | thread/resume{threadId}. The threadId comes back BOTH in the
         // thread/* RESULT and the `thread/started` NOTIFICATION; the reader binds it
         // from the latter (two-id, §4.1). For Resume we already hold it, so
         // run_handshake pre-seeds the binding so the first `turn/start` has a
@@ -243,27 +223,15 @@ impl BackendConnection for CodexConnection {
                 last_turn_id: at_turn_id.as_deref(),
             },
         };
-        backend.run_handshake(handshake_mode).await?;
-
-        // codex-model-gating: `thread/start` intentionally did NOT bind `config.model`
-        // (see `thread_start_params`), nor a permission tier (`thread/start` carries no
-        // `permissions` field, U1) — the thread launched on codex's own default model +
-        // default permission profile. Now apply the requested model+mode the ACP way:
-        // wait for `model/list` / `permissionProfile/list` to fill the catalogs, then
-        // dispatch VALIDATED `SetModel`/`SetMode` (each dropped if not in its catalog, so
-        // a stale picker default never poisons every turn). Detached + off the open hot
-        // path; only a Fresh session with a requested model and/or mode does any work
-        // (Resume keeps codex's rollout-restored model + permission tier; no requested
-        // config → nothing to reconcile). The two are SEQUENCED (model first) only to keep
-        // the two writes deterministic — SetMode no longer depends on current_model
-        // (feature 012置换: permissions channel), but sequencing keeps the wire order stable.
-        if matches!(spec, SessionSpec::Fresh { .. }) && (config.model.is_some() || config.mode.is_some()) {
-            let backend = Arc::new(backend);
-            spawn_codex_reconcile(backend.clone(), config.model.clone(), config.mode.clone());
-            return Ok(backend);
+        backend.open_thread(handshake_mode, config.model.as_deref()).await?;
+        let backend = Arc::new(backend);
+        if matches!(spec, SessionSpec::Fresh { .. })
+            && let Some(mode) = config.mode
+        {
+            let backend = backend.clone();
+            tokio::spawn(async move { reconcile_codex_mode(&backend, mode).await });
         }
-
-        Ok(Arc::new(backend))
+        Ok(backend)
     }
 
     async fn close_session(&self, _session_id: &str) -> Result<(), BackendError> {
@@ -289,25 +257,6 @@ impl BackendConnection for CodexConnection {
 /// thread on codex's launch default rather than risk binding a bad model/mode.
 const CODEX_RECONCILE_POLLS: u32 = 100;
 
-/// codex-model/mode-gating self-heal (the ACP `clear_invalid_desired_*` +
-/// `reconcile_session` port). `thread/start` launched the thread on codex's OWN default
-/// model+mode (it deliberately did not embed `config.model`, and codex has no
-/// `thread/start` mode param at all). This detached task applies the requested model
-/// then mode, each validated against its discovered catalog. The two are SEQUENCED —
-/// model MUST settle first because `SetMode` builds a `collaborationMode` around the
-/// tracked `current_model`; running them concurrently could fire `SetMode` while
-/// `current_model` is still the (possibly-invalid) optimistic seed or already cleared.
-fn spawn_codex_reconcile(backend: Arc<CodexSessionBackend>, model: Option<String>, mode: Option<String>) {
-    tokio::spawn(async move {
-        if let Some(model) = model {
-            reconcile_codex_model(&backend, model).await;
-        }
-        if let Some(mode) = mode {
-            reconcile_codex_mode(&backend, mode).await;
-        }
-    });
-}
-
 /// Wait for a codex `*/list` catalog to populate `discovered`, returning the id list.
 /// Empty vec = never populated within the poll bound (cannot validate).
 async fn await_codex_catalog(
@@ -327,57 +276,7 @@ async fn await_codex_catalog(
     Vec::new()
 }
 
-/// Apply `requested` model the ACP way: wait for `model/list` to fill the catalog, then
-///   - if `requested` IS in the catalog → dispatch a `SetModel` (validated apply;
-///     success converges via `thread/settings/updated`);
-///   - if `requested` is NOT in the catalog → DROP it (WARN) and clear the optimistic
-///     open-time `current_model` seed, so a stale frontend default (e.g. `gpt-5.5` the
-///     local codex lacks) never binds and poisons every turn with an opaque
-///     UNKNOWN_UPSTREAM_ERROR. Exact ACP contract (`session/new` carried no model; the
-///     model was applied only after `clear_invalid_desired_model` validated it against
-///     the session/new catalog), adapted to codex's `model/list`-after-`thread/start`
-///     ordering.
-async fn reconcile_codex_model(backend: &CodexSessionBackend, requested: String) {
-    let catalog = await_codex_catalog(backend, |d| d.models.iter().map(|m| m.id.clone()).collect()).await;
-
-    if catalog.is_empty() {
-        // Never learned the catalog → cannot validate. Leave codex on its launch
-        // default (the safe choice) rather than bind a possibly-invalid model.
-        tracing::warn!(
-            requested_model = %requested,
-            "codex model reconcile: model/list never populated; leaving thread on codex default \
-             (requested model NOT applied — cannot validate)"
-        );
-        return;
-    }
-
-    if !catalog.contains(&requested) {
-        // DROP the invalid desire (ACP `clear_invalid_desired_model`). Clear the
-        // optimistic open-time seed so SetMode can't later build a collaborationMode
-        // around a model codex rejected, and the UI intent doesn't outlive reality.
-        tracing::warn!(
-            requested_model = %requested,
-            catalog = ?catalog,
-            "codex model reconcile: requested model not in catalog; dropping it \
-             (thread stays on codex default)"
-        );
-        *backend.current_model.lock().await = None;
-        return;
-    }
-
-    // Valid → apply via the normal SetModel wire (validated apply). Success converges to
-    // the UI via the `thread/settings/updated` → ConfigChanged notif; a rejection
-    // surfaces as a Notice{Warning} (pending_set path).
-    tracing::info!(
-        model = %requested,
-        "codex model reconcile: applying requested model (validated against catalog)"
-    );
-    if let Err(e) = backend.dispatch(Command::SetModel { model: requested }).await {
-        tracing::error!(error = %e, "codex model reconcile: SetModel dispatch failed");
-    }
-}
-
-/// Apply `requested` mode the ACP way, symmetric to [`reconcile_codex_model`]. For codex
+/// Apply `requested` mode the ACP way. For codex
 /// the mode axis IS the permission axis: a thread always launches on codex's default
 /// permission profile (`thread/start` carries NO `permissions` field, U1), so a persisted
 /// non-default tier was never applied at open before this. This closes that gap AND
@@ -565,7 +464,7 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
         params["cwd"] = json!(cwd);
     }
     // NB: `config.model` is intentionally NOT written here — see the doc comment
-    // above. It is applied post-discovery by `reconcile_codex_model` (validated).
+    // above. It is applied post-discovery by `set_model` (validated).
     if !config.init.mcp_servers.is_empty() {
         params["config"] = json!({ "mcp_servers": build_codex_mcp_servers(&config.init.mcp_servers) });
     }
@@ -853,11 +752,6 @@ pub struct CodexSessionBackend {
     /// supplied tokens. UNLIKE infra reverse-RPCs this is NOT auto-answered — a
     /// human/credential source must satisfy it (mid-session re-auth, §6b b3).
     pending_auth_id: Arc<Mutex<Option<Value>>>,
-    /// The current model id (M1): codex's `collaborationMode` for SetMode REQUIRES
-    /// `settings.model`, so the backend must know it. Seeded from config at open,
-    /// updated by `dispatch(SetModel)` + the `thread/settings/updated` notif. None
-    /// until known → SetMode rejects (can't build a valid collaborationMode).
-    current_model: Arc<Mutex<Option<String>>>,
     /// REST-recovery (`GET /confirmations`) source: the currently-open (unanswered)
     /// tool/file/elicitation approval requests, keyed by the SAME request_id the
     /// backend surfaced on `SessionEvent::Permission` (so the recovered card's
@@ -900,7 +794,7 @@ pub struct CodexSessionBackend {
     /// converges via the separate `thread/settings/updated` notification (handled in
     /// `map_notification` → ConfigChanged, live-verified), so emitting here too would
     /// duplicate the ConfigChanged. The codex analogue of acp_conn's `pending_set`.
-    pending_set: Arc<Mutex<HashMap<u64, String>>>,
+    pending_set: Arc<Mutex<HashMap<u64, PendingSet>>>,
     /// B5 mid-turn delivery: rpc-id → in-flight `turn/steer` ack correlation.
     /// dispatch(Steer) inserts and AWAITS the oneshot so the caller learns the
     /// synchronous accept/reject (codex acks a steer with `{turnId}` ~0ms,
@@ -915,6 +809,17 @@ pub struct CodexSessionBackend {
 }
 
 /// One in-flight `turn/steer` awaiting its synchronous RPC ack (B5).
+struct PendingSet {
+    label: String,
+    ack: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+impl From<String> for PendingSet {
+    fn from(label: String) -> Self {
+        Self { label, ack: None }
+    }
+}
+
 struct PendingSteer {
     /// The mid-turn correlation id (sent as `clientUserMessageId`). On a result
     /// the reader emits `MessageLifecycle{Completed}` for it — codex has no
@@ -965,6 +870,7 @@ enum DiscoveryKind {
 struct Discovered {
     models: Vec<crate::capability::ModelInfo>,
     current_effort: Option<String>,
+    current_model: Option<String>,
     /// For codex this holds the fixed permission-tier mode enum mapped from
     /// `permissionProfile/list` (feature 012), NOT collaborationMode.
     modes: Vec<crate::capability::ModeInfo>,
@@ -1004,7 +910,7 @@ struct CodexReaderState {
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
-    pending_set: Arc<Mutex<HashMap<u64, String>>>,
+    pending_set: Arc<Mutex<HashMap<u64, PendingSet>>>,
     pending_steers: Arc<Mutex<HashMap<u64, PendingSteer>>>,
     pending_resume: Arc<Mutex<Option<u64>>>,
     resume_poison: Arc<Mutex<Option<String>>>,
@@ -1199,7 +1105,10 @@ impl CodexSessionBackend {
     /// live path `dispatch(SetMode/SetModel)` registers it.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_pending_set_for_test(&self, rpc_id: u64, label: impl Into<String>) {
-        self.pending_set.lock().await.insert(rpc_id, label.into());
+        self.pending_set
+            .lock()
+            .await
+            .insert(rpc_id, PendingSet::from(label.into()));
     }
 
     /// Test-support seam: register a pending `thread/resume` rpc id so a hermetic
@@ -1250,7 +1159,6 @@ impl CodexSessionBackend {
         let active_turn_id = Arc::new(Mutex::new(None));
         let pending_auth_id = Arc::new(Mutex::new(None));
         let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let current_model = Arc::new(Mutex::new(None));
         let pending_sends = Arc::new(Mutex::new(HashMap::new()));
         let pending_discovery = Arc::new(Mutex::new(HashMap::new()));
         let pending_set = Arc::new(Mutex::new(HashMap::new()));
@@ -1334,7 +1242,6 @@ impl CodexSessionBackend {
             active_turn_id,
             pending_auth_id,
             pending_tool_approvals,
-            current_model,
             pending_sends,
             pending_discovery,
             pending_set,
@@ -1411,8 +1318,87 @@ impl CodexSessionBackend {
         )))
     }
 
-    /// Replay the JSON-RPC handshake over the (already-connected) stdin: an
-    /// `initialize`, then `thread/start` (Fresh / lost-Resume) or `thread/resume`
+    async fn open_thread(&self, mode: HandshakeMode<'_>, model: Option<&str>) -> Result<(), BackendError> {
+        let inherit_fork_model = matches!(mode, HandshakeMode::Fork { .. });
+        self.run_handshake(mode).await?;
+        if let Some(model) = model.filter(|_| !inherit_fork_model)
+            && let Err(error) = self.set_model(model).await
+        {
+            tracing::warn!(conversation_id = %self.session_id, requested_model = %model, %error,
+                "codex model reconcile skipped");
+        }
+        Ok(())
+    }
+
+    async fn set_model(&self, model: &str) -> Result<(), BackendError> {
+        let catalog = await_codex_catalog(self, |d| d.models.iter().map(|m| m.id.clone()).collect()).await;
+        if !catalog.iter().any(|id| id == model) {
+            return Err(BackendError::Transport(format!(
+                "codex model '{model}' is unavailable in the discovered catalog"
+            )));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while self.pending_resume.lock().await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| BackendError::HandshakeTimeout("codex thread/resume did not respond".into()))?;
+        let tid = self.bound_thread().await?;
+        if self.capabilities().current_model.as_deref() == Some(model) {
+            return Ok(());
+        }
+        self.update_setting(&tid, "model", model).await
+    }
+
+    async fn set_effort(&self, effort: &str) -> Result<(), BackendError> {
+        let caps = self.capabilities();
+        if let Some(model) = caps
+            .available_models
+            .iter()
+            .find(|m| Some(&m.id) == caps.current_model.as_ref())
+            && !model.reasoning_efforts.is_empty()
+            && !model.reasoning_efforts.iter().any(|value| value == effort)
+        {
+            return Err(BackendError::Transport(format!(
+                "codex model '{}' does not advertise reasoning effort '{effort}'",
+                model.id
+            )));
+        }
+        let tid = self.bound_thread().await?;
+        self.update_setting(&tid, "effort", effort).await
+    }
+
+    async fn update_setting(&self, tid: &str, setting: &str, value: &str) -> Result<(), BackendError> {
+        let id = self.next_rpc_id();
+        let (ack, reply) = tokio::sync::oneshot::channel();
+        self.pending_set.lock().await.insert(
+            id,
+            PendingSet {
+                label: format!("{setting}\u{2192}{value}"),
+                ack: Some(ack),
+            },
+        );
+        let result = async {
+            self.write_frame(json!({
+                "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
+                "params": { "threadId": tid, (setting): value }
+            }))
+            .await?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+                .await
+                .map_err(|_| BackendError::Transport("codex settings update timed out".into()))?
+                .map_err(|_| BackendError::Transport("codex settings update acknowledgement was lost".into()))?
+                .map_err(BackendError::Transport)
+        }
+        .await;
+        if result.is_err() {
+            self.pending_set.lock().await.remove(&id);
+        }
+        result
+    }
+
+    /// Replay initialization and `thread/start` (Fresh / lost-Resume) or `thread/resume`
     /// (Resume — pre-seeds the threadId binding), then the model/list +
     /// collaborationMode/list discovery calls (registered in `pending_discovery`
     /// so the reader fills `discovered`). Shared by `open_session` (the initial
@@ -1566,9 +1552,16 @@ impl CodexSessionBackend {
             Some(tid) => HandshakeMode::Resume(tid),
             None => HandshakeMode::Fresh,
         };
-        if let Err(e) = self.run_handshake(mode).await {
+        let previous = self.capabilities();
+        if let Err(e) = self.open_thread(mode, previous.current_model.as_deref()).await {
             reader.abort();
             return Err(e);
+        }
+        if let Some(effort) = previous.current_effort
+            && self.capabilities().current_effort.as_ref() != Some(&effort)
+            && let Err(error) = self.set_effort(&effort).await
+        {
+            tracing::warn!(conversation_id = %self.session_id, %effort, %error, "codex wake effort reconcile skipped");
         }
         Ok(ProcHandle::new(reader, io))
     }
@@ -1592,7 +1585,7 @@ async fn reader_task(
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
-    pending_set: Arc<Mutex<HashMap<u64, String>>>,
+    pending_set: Arc<Mutex<HashMap<u64, PendingSet>>>,
     pending_steers: Arc<Mutex<HashMap<u64, PendingSteer>>>,
     pending_resume: Arc<Mutex<Option<u64>>>,
     resume_poison: Arc<Mutex<Option<String>>>,
@@ -1741,6 +1734,19 @@ async fn reader_task(
                                         backend_session_id: Some(tid.to_string()),
                                     },
                                 );
+                            }
+                        }
+                        if m == "thread/settings/updated" {
+                            let settings = params.get("threadSettings").or_else(|| params.get("thread_settings"));
+                            if let Some(settings) = settings {
+                                let mut state = discovered.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(model) = settings.get("model").and_then(Value::as_str) {
+                                    state.current_model = Some(model.to_owned());
+                                    title_gen.set_model(Some(model.to_owned()));
+                                }
+                                if let Some(effort) = settings.get("effort") {
+                                    state.current_effort = effort.as_str().map(str::to_owned);
+                                }
                             }
                         }
                         if m == "turn/started" {
@@ -1898,6 +1904,22 @@ async fn reader_task(
                                     .unwrap_or("request rejected (no error message)")
                                     .to_string()
                             });
+                            // Start/resume/fork replies report the actual model and effort.
+                            if let Some(result) = frame.get("result")
+                                && let Some(model) = result.get("model").and_then(Value::as_str)
+                                && result.get("thread").is_some()
+                            {
+                                title_gen.set_model(Some(model.to_owned()));
+                                discovered.lock().unwrap_or_else(|e| e.into_inner()).current_model =
+                                    Some(model.to_owned());
+                            }
+                            if let Some(result) = frame.get("result")
+                                && result.get("thread").is_some()
+                                && let Some(effort) = result.get("reasoningEffort")
+                            {
+                                discovered.lock().unwrap_or_else(|e| e.into_inner()).current_effort =
+                                    effort.as_str().map(str::to_owned);
+                            }
                             // (ELECTRON-3Q0 fix A) Claim the thread/resume response.
                             // An ERROR ("no rollout found for thread id …", verified:
                             // samples/codex-cli/0.144.1/dead_resume.jsonl) means the
@@ -1952,15 +1974,6 @@ async fn reader_task(
                                 );
                                 *resume_poison.lock().await = Some(format!("codex thread/fork failed: {msg}"));
                                 continue;
-                            }
-                            // Start/resume/fork replies report the thread's own default
-                            // effort even when the user has never changed it in AionUi.
-                            if let Some(result) = frame.get("result")
-                                && result.get("thread").is_some()
-                                && let Some(effort) = result.get("reasoningEffort")
-                            {
-                                discovered.lock().unwrap_or_else(|e| e.into_inner()).current_effort =
-                                    effort.as_str().map(str::to_owned);
                             }
                             let pending_send = pending_sends.lock().await.remove(&rid);
                             if let Some(send) = pending_send {
@@ -2117,44 +2130,60 @@ async fn reader_task(
                                 }
                             }
 
-                            // SetMode/SetModel: claim the `thread/settings/update`
-                            // response (dispatch registered rpc_id → "mode→<v>"/"model→<v>").
-                            // A JSON-RPC ERROR (codex rejected the model/mode) is surfaced
-                            // as a Notice{Warning} + error log so a FAILED set is visible
-                            // instead of being silently dropped (it used to be claimed by no
-                            // one). A SUCCESS does NOTHING here: codex converges via the
-                            // separate `thread/settings/updated` notification (→ ConfigChanged,
-                            // live-verified) — emitting a second ConfigChanged would duplicate.
-                            // On SUCCESS this does nothing: codex converges via the
-                            // separate thread/settings/updated notification (→ ConfigChanged),
-                            // so the claim only matters when the response carries an error.
-                            if let Some(label) = pending_set.lock().await.remove(&rid)
-                                && let Some(err) = frame.get("error")
-                            {
-                                let message = err
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("set rejected")
-                                    .to_string();
-                                tracing::error!(
-                                    conversation_id = %session_id,
-                                    set = %label,
-                                    "codex thread/settings/update (SetMode/SetModel/effort) rejected by agent: {message}"
-                                );
-                                emit(
-                                    &event_tx,
-                                    &session_id,
-                                    turn_gen.load(Ordering::SeqCst),
-                                    SessionEvent::Notice {
-                                        // NoticeLevel has no Error tier; Warning is the
-                                        // highest user-facing level (the error-ness is in
-                                        // the message + the error! log above).
-                                        level: crate::event::NoticeLevel::Warning,
-                                        message: format!("{label} failed: {message}"),
-                                        localized: None,
-                                        supersedes_key: None,
-                                    },
-                                );
+                            let pending = pending_set.lock().await.remove(&rid);
+                            if let Some(PendingSet { label, ack }) = pending {
+                                if let Some(ack) = ack {
+                                    if error_message.is_none()
+                                        && let Some(model) = label.strip_prefix("model\u{2192}")
+                                    {
+                                        let previous = discovered
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .current_model
+                                            .replace(model.to_owned());
+                                        title_gen.set_model(Some(model.to_owned()));
+                                        tracing::info!(
+                                            conversation_id = %session_id,
+                                            requested_model = %model,
+                                            previous_model = ?previous,
+                                            running_model = %model,
+                                            "codex set_model applied"
+                                        );
+                                    }
+                                    if error_message.is_none()
+                                        && let Some(effort) = label.strip_prefix("effort\u{2192}")
+                                    {
+                                        discovered.lock().unwrap_or_else(|e| e.into_inner()).current_effort =
+                                            Some(effort.to_owned());
+                                    }
+                                    let _ = ack.send(error_message.clone().map_or(Ok(()), Err));
+                                }
+                                if let Some(err) = frame.get("error") {
+                                    let message = err
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("set rejected")
+                                        .to_string();
+                                    tracing::error!(
+                                        conversation_id = %session_id,
+                                        set = %label,
+                                        "codex thread/settings/update (SetMode/SetModel/effort) rejected by agent: {message}"
+                                    );
+                                    emit(
+                                        &event_tx,
+                                        &session_id,
+                                        turn_gen.load(Ordering::SeqCst),
+                                        SessionEvent::Notice {
+                                            // NoticeLevel has no Error tier; Warning is the
+                                            // highest user-facing level (the error-ness is in
+                                            // the message + the error! log above).
+                                            level: crate::event::NoticeLevel::Warning,
+                                            message: format!("{label} failed: {message}"),
+                                            localized: None,
+                                            supersedes_key: None,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -4259,7 +4288,7 @@ impl SessionBackend for CodexSessionBackend {
                 self.pending_set
                     .lock()
                     .await
-                    .insert(id, format!("mode\u{2192}{profile_id}"));
+                    .insert(id, format!("mode\u{2192}{profile_id}").into());
                 let frame = json!({
                     "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
                     "params": {
@@ -4275,32 +4304,10 @@ impl SessionBackend for CodexSessionBackend {
                 })
             }
             Command::SetModel { model } => {
-                // F-4: between-turn config write → wake a suspended session first.
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                // codex `thread/settings/update{threadId, model}` (verified frame:
-                // {"threadId":..,"model":"gpt-5.5"}). Applies to subsequent turns.
-                // Track it so a subsequent SetMode can build collaborationMode (M1).
-                let tid = self.bound_thread().await?;
-                *self.current_model.lock().await = Some(model.clone());
-                // Keep the title latch on the model the user is actually talking
-                // to — a title run started after a switch must not use the stale
-                // open-time model.
-                self.reader_state.title_gen.set_model(Some(model.clone()));
-                let id = self.next_rpc_id();
-                // Register the rpc id so the reader claims the response: a JSON-RPC
-                // error (codex rejected the model) surfaces as a Notice instead of
-                // being dropped (success converges via thread/settings/updated).
-                self.pending_set
-                    .lock()
-                    .await
-                    .insert(id, format!("model\u{2192}{model}"));
-                let frame = json!({
-                    "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
-                    "params": { "threadId": tid, "model": model }
-                });
-                self.write_frame(frame).await?;
+                self.set_model(&model).await?;
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -4486,18 +4493,8 @@ impl SessionBackend for CodexSessionBackend {
                     turn_gen: self.turn_gen.load(Ordering::SeqCst),
                 })
             }
-            // codex's reasoning effort IS a first-class `thread/settings/update` field:
-            // `ThreadSettingsUpdateParams.effort` ("Override the reasoning effort for
-            // subsequent turns" → ReasoningEffort enum), verified in the generated
-            // schema (samples/codex-cli/0.137.0/schema-full/ClientRequest.json,
-            // ThreadSettingsUpdateParams). So the effort option routes through the exact
-            // same wire SetModel/SetMode use — just with `{effort}` in params. The value
-            // reaching here is one of the model's advertised `supportedReasoningEfforts`
-            // (parsed verbatim from the catalog), so it is passed through unvalidated
-            // exactly like `model`; codex rejects an out-of-catalog value with a JSON-RPC
-            // error, which the reader surfaces as a Notice (validation is the reader's job
-            // on the response, matching SetModel/SetMode). Any OTHER config option has no
-            // codex wire and still rejects.
+            // ThreadSettingsUpdateParams.effort is a next-turn override (verified:
+            // codex-cli 0.166.0 app-server schema, v2/ThreadSettingsUpdateParams.json).
             Command::SetConfigOption { option_id, value }
                 if matches!(option_id.as_str(), "effort" | "reasoning_effort" | "thought_level") =>
             {
@@ -4505,20 +4502,7 @@ impl SessionBackend for CodexSessionBackend {
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                let tid = self.bound_thread().await?;
-                let id = self.next_rpc_id();
-                // Register the rpc id so the reader claims the response: a JSON-RPC error
-                // (codex rejected the effort) surfaces as a Notice instead of being
-                // dropped (success converges via thread/settings/updated).
-                self.pending_set
-                    .lock()
-                    .await
-                    .insert(id, format!("effort\u{2192}{value}"));
-                let frame = json!({
-                    "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
-                    "params": { "threadId": tid, "effort": value }
-                });
-                self.write_frame(frame).await?;
+                self.set_effort(&value).await?;
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -4586,6 +4570,7 @@ impl SessionBackend for CodexSessionBackend {
             caps.available_models = disc.models.clone();
         }
         caps.current_effort = disc.current_effort.clone();
+        caps.current_model = disc.current_model.clone();
         if !disc.modes.is_empty() {
             caps.available_modes = disc.modes.clone();
         }
@@ -7383,49 +7368,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_set_model_writes_thread_settings_update() {
-        // R6 SetModel → `thread/settings/update{threadId, model}` (verified frame).
-        let fake = fake_with_binding("th-5", None);
-        let captured = fake.captured_stdin();
-        let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
-        backend
-            .dispatch(Command::SetModel {
-                model: "gpt-5.5".into(),
-            })
-            .await
-            .expect("accepted");
-        let written = captured_str(&captured).await;
-        assert!(
-            written.contains(r#""method":"thread/settings/update""#),
-            "wrote thread/settings/update, got: {written}"
-        );
-        assert!(
-            written.contains(r#""model":"gpt-5.5""#),
-            "carries the model, got: {written}"
-        );
-        assert!(
-            written.contains(r#""threadId":"th-5""#),
-            "carries threadId, got: {written}"
-        );
-    }
-
-    #[tokio::test]
     async fn dispatch_set_config_option_effort_writes_thread_settings_update() {
         // codex's reasoning effort is a first-class `thread/settings/update{threadId,
         // effort}` field (schema: ThreadSettingsUpdateParams.effort → ReasoningEffort),
         // so SetConfigOption{effort} routes through the same wire as SetModel/SetMode —
         // NOT a CommandNotSupported reject. Each effort alias id maps to the `effort` key.
         for option_id in ["effort", "reasoning_effort", "thought_level"] {
-            let fake = fake_with_binding("th-7", None);
-            let captured = fake.captured_stdin();
-            let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
-            backend
-                .dispatch(Command::SetConfigOption {
-                    option_id: option_id.into(),
-                    value: "high".into(),
-                })
-                .await
-                .unwrap_or_else(|e| panic!("effort id `{option_id}` must be accepted, got: {e:?}"));
+            let (backend, captured, _, release_ack) = backend_with_model_fixture(false).await;
+            let dispatch = tokio::spawn(async move {
+                backend
+                    .dispatch(Command::SetConfigOption {
+                        option_id: option_id.into(),
+                        value: "high".into(),
+                    })
+                    .await
+            });
+            wait_for_settings_write(&captured, "effort", "high").await;
+            release_ack();
+            dispatch.await.unwrap().expect("effort switch should be acknowledged");
             let written = captured_str(&captured).await;
             assert!(
                 written.contains(r#""method":"thread/settings/update""#),
@@ -7436,7 +7396,7 @@ mod tests {
                 "id `{option_id}` carries the effort value, got: {written}"
             );
             assert!(
-                written.contains(r#""threadId":"th-7""#),
+                written.contains(r#""threadId":"th-rec""#),
                 "id `{option_id}` carries threadId, got: {written}"
             );
         }
@@ -7942,7 +7902,7 @@ mod tests {
     /// codex enum values. MODEL IS NEVER EMBEDDED (codex-model-gating regression fix):
     /// the model binds the whole thread and cannot be validated at this instant
     /// (model/list comes AFTER thread/start), so a requested model is applied later
-    /// via a validated `SetModel` (`reconcile_codex_model`), never here.
+    /// via a validated `SetModel` (`set_model`), never here.
     #[test]
     fn thread_start_frame_threads_cwd_and_never_model() {
         let frame = thread_start_params(&SessionConfig {
@@ -8643,79 +8603,107 @@ mod tests {
         );
     }
 
-    // ===== codex-model-gating: post-handshake validated model reconcile =====
-
-    /// Build a backend whose reader has already learned a two-model catalog
-    /// (`openai.gpt-5.5`, `openai.gpt-5.4`) AND bound a thread — the state
-    /// `reconcile_codex_model` runs against. Returns (Arc<backend>, captured
-    /// stdin) so a test can drive the reconcile and inspect the frames it writes.
-    async fn backend_with_catalog_and_binding() -> (Arc<CodexSessionBackend>, Arc<tokio::sync::Mutex<Vec<u8>>>) {
-        let started = r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-rec"}}}"#;
-        let model_resp = r#"{"jsonrpc":"2.0","id":50,"result":{"data":[{"id":"openai.gpt-5.5","displayName":"GPT-5.5","isDefault":true},{"id":"openai.gpt-5.4","displayName":"gpt-5.4"}],"nextCursor":null}}"#;
-        let bytes = format!("{started}\n{model_resp}\n").into_bytes();
-        let fake = FakeAgentIo::never_exits(bytes);
+    async fn backend_with_model_fixture(
+        resume: bool,
+    ) -> (
+        Arc<CodexSessionBackend>,
+        Arc<tokio::sync::Mutex<Vec<u8>>>,
+        impl Fn(),
+        impl Fn(),
+    ) {
+        let started = r#"{"method":"thread/started","params":{"thread":{"id":"th-rec"}}}"#;
+        let catalog =
+            r#"{"id":3,"result":{"data":[{"id":"sol","displayName":"Sol"},{"id":"astra","displayName":"Astra"}]}}"#;
+        let opened = r#"{"id":2,"result":{"thread":{"id":"th-rec"},"model":"sol","reasoningEffort":"medium"}}"#;
+        let discovery = format!("{opened}\n{catalog}\n").into_bytes();
+        let ack = b"{\"id\":5,\"result\":{}}\n".to_vec();
+        let fake =
+            FakeAgentIo::never_exits(format!("{started}\n").into_bytes()).with_gated_segments(vec![discovery, ack]);
         let captured = fake.captured_stdin();
-        let backend = CodexSessionBackend::build_with_io("codex-rec", Box::new(fake)).await;
-        backend.pending_discovery.lock().await.insert(50, DiscoveryKind::Models);
-        // Drive the reader so it binds the thread + fills the catalog.
-        let _events = backend.events();
-        for _ in 0..40 {
-            let filled = !backend
-                .discovered
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .models
-                .is_empty();
-            let bound = backend.thread_binding.lock().await.is_some();
-            if filled && bound {
-                break;
+        let release_discovery = fake.segment_releaser();
+        let release_ack = fake.segment_releaser();
+        let backend = Arc::new(CodexSessionBackend::build_with_io("codex-rec", Box::new(fake)).await);
+        if !resume {
+            backend.run_handshake(HandshakeMode::Fresh).await.unwrap();
+            release_discovery();
+        }
+        (backend, captured, release_discovery, release_ack)
+    }
+
+    #[tokio::test]
+    async fn dispatch_set_model_writes_thread_settings_update() {
+        let (backend, captured, _, release_ack) = backend_with_model_fixture(false).await;
+        let dispatch = tokio::spawn({
+            let backend = backend.clone();
+            async move { backend.dispatch(Command::SetModel { model: "astra".into() }).await }
+        });
+        wait_for_settings_write(&captured, "model", "astra").await;
+        release_ack();
+        dispatch.await.unwrap().expect("model switch should be acknowledged");
+        assert_eq!(backend.capabilities().current_model.as_deref(), Some("astra"));
+    }
+
+    #[tokio::test]
+    async fn resume_reconciles_a_model_different_from_the_rollout() {
+        let (backend, captured, release_discovery, release_ack) = backend_with_model_fixture(true).await;
+        let open = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .open_thread(HandshakeMode::Resume("th-rec"), Some("astra"))
+                    .await
+            }
+        });
+        let handshake = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let handshake = captured_str(&captured).await;
+                if handshake.contains("model/list") {
+                    break handshake;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resume must request the model catalog");
+        assert!(handshake.contains(r#""method":"thread/resume""#), "{handshake}");
+        release_discovery();
+        wait_for_settings_write(&captured, "model", "astra").await;
+        release_ack();
+        open.await.unwrap().expect("resume should succeed");
+        assert_eq!(backend.capabilities().current_model.as_deref(), Some("astra"));
+    }
+
+    #[tokio::test]
+    async fn codex_model_reconcile_leaves_the_running_model_on_unknown_request() {
+        let (backend, captured, _, _) = backend_with_model_fixture(false).await;
+        let error = backend
+            .dispatch(Command::SetModel {
+                model: "unknown".into(),
+            })
+            .await
+            .expect_err("unknown live model should be rejected");
+        assert!(error.to_string().contains("unavailable in the discovered catalog"));
+        assert_eq!(backend.capabilities().current_model.as_deref(), Some("sol"));
+        assert!(!captured_str(&captured).await.contains("thread/settings/update"));
+    }
+
+    async fn wait_for_settings_write(captured: &Arc<tokio::sync::Mutex<Vec<u8>>>, setting: &str, value: &str) {
+        for _ in 0..100 {
+            let frame = {
+                let bytes = captured.lock().await;
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find(|frame| frame["method"] == "thread/settings/update")
+            };
+            if let Some(frame) = frame {
+                assert_eq!(frame["params"], json!({ "threadId": "th-rec", (setting): value }));
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        (Arc::new(backend), captured)
-    }
-
-    /// A requested model that IS in the discovered catalog is applied via a real
-    /// `thread/settings/update{model}` (the validated apply) — the same wire a manual
-    /// SetModel uses. This is the codex analogue of ACP's reconcile issuing `set_model`
-    /// only for a desire that survived `clear_invalid_desired_model`.
-    #[tokio::test]
-    async fn codex_model_reconcile_applies_valid_model() {
-        let (backend, captured) = backend_with_catalog_and_binding().await;
-        reconcile_codex_model(&backend, "openai.gpt-5.4".into()).await;
-        let written = captured_str(&captured).await;
-        assert!(
-            written.contains(r#""method":"thread/settings/update""#),
-            "a catalog-valid model is applied via thread/settings/update, got: {written}"
-        );
-        assert!(
-            written.contains(r#""model":"openai.gpt-5.4""#),
-            "carries the requested (valid) model, got: {written}"
-        );
-    }
-
-    /// A requested model that is NOT in the catalog (a stale frontend picker default the
-    /// local codex lacks — the exact "新会话首个回复报上游错误" repro) is DROPPED: no
-    /// `thread/settings/update` is written (the thread stays on codex's launch default),
-    /// and the optimistic open-time `current_model` seed is cleared so a later SetMode
-    /// can't build a collaborationMode around a model codex rejected. This is the port of
-    /// ACP's `clear_invalid_desired_model`.
-    #[tokio::test]
-    async fn codex_model_reconcile_drops_invalid_model_and_clears_seed() {
-        let (backend, captured) = backend_with_catalog_and_binding().await;
-        // Optimistic open-time seed (open_session sets this from config.model).
-        *backend.current_model.lock().await = Some("gpt-5.5-that-local-codex-lacks".into());
-        // Run the reconcile inline (awaited directly — no detached task).
-        reconcile_codex_model(&backend, "gpt-5.5-that-local-codex-lacks".into()).await;
-        assert!(
-            backend.current_model.lock().await.is_none(),
-            "an invalid requested model must clear the optimistic current_model seed"
-        );
-        let written = captured_str_allow_empty(&captured).await;
-        assert!(
-            !written.contains(r#""method":"thread/settings/update""#),
-            "an invalid model must NOT be applied to codex (no thread/settings/update), got: {written}"
-        );
+        panic!("no {setting} update written");
     }
 
     /// Drain captured stdin WITHOUT requiring non-empty output (the invalid-model
