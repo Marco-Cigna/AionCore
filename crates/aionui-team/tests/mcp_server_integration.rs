@@ -248,7 +248,7 @@ async fn mc1_correct_token_connects() {
     send_request(&mut stream, &req).await;
     let resp = read_response(&mut stream).await;
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
     assert!(!names.contains(&"team_list_models"));
 
@@ -315,7 +315,7 @@ async fn tools_list_returns_all_13_tools() {
     let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
 
     let names = list_tools(&mut stream, 10).await;
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 15);
     assert!(names.contains(&"team_run_check".to_owned()));
 
     assert!(names.contains(&"team_read_messages".to_owned()));
@@ -327,6 +327,7 @@ async fn tools_list_returns_all_13_tools() {
     assert!(names.contains(&"team_members".to_owned()));
     assert!(names.contains(&"team_rename_agent".to_owned()));
     assert!(names.contains(&"team_clear_agent_context".to_owned()));
+    assert!(names.contains(&"team_clear_worker_cooldowns".to_owned()));
     assert!(names.contains(&"team_shutdown_agent".to_owned()));
     assert!(names.contains(&"team_list_assistants".to_owned()));
     assert!(names.contains(&"team_describe_assistant".to_owned()));
@@ -345,6 +346,9 @@ async fn mcp_tools_list_filters_lead_only_tools() {
     assert!(!names.contains(&"team_spawn_agent".to_owned()));
     assert!(!names.contains(&"team_rename_agent".to_owned()));
     assert!(!names.contains(&"team_clear_agent_context".to_owned()));
+    assert!(!names.contains(&"team_clear_worker_cooldowns".to_owned()));
+    let denied = call_tool(&mut stream, 10, "team_clear_worker_cooldowns", json!({})).await;
+    assert!(is_error_response(&denied));
     assert!(!names.contains(&"team_shutdown_agent".to_owned()));
     assert!(names.contains(&"team_send_message".to_owned()));
 

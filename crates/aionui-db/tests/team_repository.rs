@@ -1510,13 +1510,167 @@ async fn dispatch_receipt_is_atomic_and_only_its_current_owner_can_return_it() {
 }
 
 #[tokio::test]
+async fn lead_runtime_switch_is_owned_atomic_and_discards_the_previous_cli_session() {
+    let (repo, db) = repo().await;
+    let team = make_team("t", "Team");
+    repo.create_team(&team).await.unwrap();
+    let agents = team.agents.replace("claude", "antigravity");
+    let switch = || aionui_db::LeadRuntimeSwitch {
+        slot: "a1",
+        conversation: "conv-1",
+        previous_type: "acp",
+        previous_backend: "claude",
+        agent_type: "antigravity",
+        backend: "antigravity",
+        model: "test-model",
+        mode: "test-mode",
+        agent_id: "agy",
+        agent_source: "builtin",
+        assistant_id: Some("bare:agy"),
+        agents_json: &agents,
+    };
+    sqlx::query(
+        "INSERT INTO conversations(id,user_id,name,type,extra,created_at,updated_at)
+        VALUES('conv-1',?,'Lead','acp',?,1,1)",
+    )
+    .bind(DEFAULT_USER_ID)
+    .bind(r#"{"teamId":"t","slot_id":"a1","workspace":"work","thought_level":"old"}"#)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        repo.switch_lead_runtime("other", "t", switch()).await,
+        Err(aionui_db::DbError::Conflict(_))
+    ));
+    // A missing session must roll back both the team roster and changed conversation.
+    assert!(
+        matches!(repo.switch_lead_runtime(DEFAULT_USER_ID,"t",switch()).await,Err(aionui_db::DbError::Conflict(reason)) if reason.contains("session"))
+    );
+    assert_eq!(
+        repo.get_team(DEFAULT_USER_ID, "t").await.unwrap().unwrap().agents,
+        team.agents
+    );
+    sqlx::query(
+        "INSERT INTO acp_session(conversation_id,agent_id,agent_source,session_id,session_config)
+        VALUES('conv-1','old','builtin','old-thread',?)",
+    )
+    .bind(r#"{"runtime":{"current_model_id":"old-model","context_usage":{"used":99}}}"#)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    repo.switch_lead_runtime(DEFAULT_USER_ID, "t", switch()).await.unwrap();
+    let (kind, extra, agent, anchor, config): (String, String, String, Option<String>, String) = sqlx::query_as(
+        "SELECT c.type,c.extra,s.agent_id,s.session_id,s.session_config FROM conversations c JOIN acp_session s
+        ON s.conversation_id=c.id WHERE c.id='conv-1'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!((kind.as_str(), agent.as_str(), anchor), ("antigravity", "agy", None));
+    let extra: serde_json::Value = serde_json::from_str(&extra).unwrap();
+    assert_eq!(extra["workspace"], "work");
+    assert_eq!(extra["backend"], "antigravity");
+    assert!(extra.get("thought_level").is_none());
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["runtime"]["current_model_id"], "test-model");
+    assert!(config["runtime"].get("context_usage").is_none());
+    assert!(matches!(
+        repo.switch_lead_runtime(DEFAULT_USER_ID, "t", switch()).await,
+        Err(aionui_db::DbError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn switched_claude_account_expires_only_the_matching_owners_window() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t", "Team")).await.unwrap();
+    let blocked = aionui_db::TeamCapacityWindow {
+        slot: "lead",
+        backend: "claude",
+        model: "opus",
+        until: now_ms() + 60_000,
+        claude_account: Some(2),
+    };
+    let switched = aionui_db::TeamCapacityWindow {
+        claude_account: Some(1),
+        ..blocked
+    };
+    repo.record_capacity_window(DEFAULT_USER_ID, "t", blocked)
+        .await
+        .unwrap();
+    let worker = aionui_db::TeamCapacityWindow {
+        slot: "worker",
+        claude_account: None,
+        ..blocked
+    };
+    repo.record_capacity_window(DEFAULT_USER_ID, "t", worker).await.unwrap();
+    assert!(
+        !repo
+            .release_switched_claude_window("other", "t", switched)
+            .await
+            .unwrap()
+    );
+    for invalid in [
+        blocked,
+        aionui_db::TeamCapacityWindow {
+            until: blocked.until - 1,
+            ..switched
+        },
+        aionui_db::TeamCapacityWindow {
+            model: "sonnet",
+            ..switched
+        },
+        aionui_db::TeamCapacityWindow {
+            slot: "worker",
+            ..switched
+        },
+        aionui_db::TeamCapacityWindow {
+            claude_account: None,
+            ..switched
+        },
+    ] {
+        assert!(
+            !repo
+                .release_switched_claude_window(DEFAULT_USER_ID, "t", invalid)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        repo.release_switched_claude_window(DEFAULT_USER_ID, "t", switched)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .release_switched_claude_window(DEFAULT_USER_ID, "t", switched)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.active_capacity_windows(DEFAULT_USER_ID, "t").await.unwrap(),
+        vec![("worker".into(), "claude".into(), "opus".into(), blocked.until)]
+    );
+}
+
+#[tokio::test]
 async fn quota_windows_are_scoped_to_the_team_owner_and_expire() {
     let (repo, _db) = repo().await;
     repo.create_team(&make_team("t", "Team")).await.unwrap();
     let until = now_ms() + 60_000;
-    repo.record_capacity_window(DEFAULT_USER_ID, "t", "w", "model-backend", "standard", until)
-        .await
-        .unwrap();
+    repo.record_capacity_window(
+        DEFAULT_USER_ID,
+        "t",
+        aionui_db::TeamCapacityWindow {
+            slot: "w",
+            backend: "model-backend",
+            model: "standard",
+            until,
+            claude_account: None,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         repo.active_capacity_windows(DEFAULT_USER_ID, "t").await.unwrap(),
         vec![("w".into(), "model-backend".into(), "standard".into(), until)]

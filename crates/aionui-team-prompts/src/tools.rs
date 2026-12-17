@@ -89,6 +89,7 @@ mod tests {
                 ("team_spawn_agent".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_rename_agent".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_clear_agent_context".to_owned(), TeamToolPermission::LeadOnly),
+                ("team_clear_worker_cooldowns".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_shutdown_agent".to_owned(), TeamToolPermission::LeadOnly),
             ]
         );

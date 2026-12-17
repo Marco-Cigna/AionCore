@@ -407,7 +407,7 @@ impl TeamSessionService {
                     McpRefreshDisposition::Unchanged | McpRefreshDisposition::Deferred => {}
                     McpRefreshDisposition::RestartNow => {
                         if let Err(error) = self
-                            .restart_agent_runtime_for_mcp_refresh(user_id, session.team_id(), &agent.slot_id)
+                            .restart_queued_agent_runtime(user_id, session.team_id(), &agent.slot_id)
                             .await
                         {
                             session
@@ -955,6 +955,12 @@ impl TeamSessionService {
         let rows = self.repo.list_turn_usage(user_id, team_id, &query).await?;
         let clamped_limit = recent_limit.clamp(1, 500);
         let mut summary = crate::usage::summarize_team_usage(team_id, &team.agents, &rows, clamped_limit);
+        if query.slot_id.is_none()
+            && query.task_id.is_none()
+            && let Ok(session) = self.published_session(team_id)
+        {
+            summary.live_workers = session.live_state(&session.scheduler().list_tasks().await?).await;
+        }
         if query.slot_id.is_none() && query.task_id.is_none() && query.since_ms.is_none() {
             let (assignments, started, total_start_delay_ms, quota_incidents) =
                 self.repo.assignment_metrics(user_id, team_id).await?;
@@ -2189,11 +2195,12 @@ impl TeamSessionService {
 
     fn spawn_slow_monitor(session: Arc<TeamSession>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut notified = HashSet::new();
             loop {
                 interval.tick().await;
+                session.flush_progress().await;
                 if let Err(error) = session.check_assignment_stalls(&mut notified).await {
                     warn!(team_id=%session.team_id(), %error,"could not check stalled assignments");
                 }
@@ -2202,7 +2209,16 @@ impl TeamSessionService {
                 for slot in &snapshot.slots {
                     expired |= session.work_coordinator().clear_expired_quota(&slot.slot_id);
                 }
-                if expired && let Some(service) = session.service_upgrade() {
+                let before = session.orchestration.defer_until.len();
+                if before > 0 {
+                    session
+                        .orchestration
+                        .defer_until
+                        .retain(|_, deadline| *deadline > now_ms());
+                }
+                if (expired || before > session.orchestration.defer_until.len())
+                    && let Some(service) = session.service_upgrade()
+                {
                     let _ = service.try_auto_dispatch_team(session.team_id()).await;
                 }
                 let current = if expired {
@@ -2774,11 +2790,30 @@ impl TeamSessionService {
             .await
     }
 
-    fn published_session(&self, team_id: &str) -> Result<Arc<TeamSession>, TeamError> {
+    pub(crate) fn published_session(&self, team_id: &str) -> Result<Arc<TeamSession>, TeamError> {
         self.sessions
             .get(team_id)
             .map(|entry| Arc::clone(&entry.session))
             .ok_or_else(|| TeamError::SessionNotFound(team_id.to_owned()))
+    }
+
+    pub(crate) async fn clear_worker_cooldowns(
+        &self,
+        team_id: &str,
+        caller: &str,
+    ) -> Result<crate::claude_quota::RecoveryReport, TeamError> {
+        let session = self.published_session(team_id)?;
+        if session.scheduler().get_agent(caller).await?.role != TeammateRole::Lead {
+            return Err(TeamError::LeaderOnly("team_clear_worker_cooldowns".into()));
+        }
+        if session.user_id() != "system_default_user" {
+            return Err(TeamError::InvalidRequest(
+                "Claude account recovery requires a local desktop session".into(),
+            ));
+        }
+        Ok(session
+            .recheck_claude_quota(crate::claude_quota::Scope::Workers, crate::claude_quota::current())
+            .await)
     }
 
     pub(crate) async fn peek_agent_messages(
@@ -2874,7 +2909,7 @@ impl TeamSessionService {
         self.restart_agent_runtime_inner(user_id, team_id, slot_id, false).await
     }
 
-    pub(crate) async fn restart_agent_runtime_for_mcp_refresh(
+    pub(crate) async fn restart_queued_agent_runtime(
         &self,
         user_id: &str,
         team_id: &str,
@@ -2905,6 +2940,22 @@ impl TeamSessionService {
             })?;
             Arc::clone(&entry.session)
         };
+        self.restart_in_session(&session, slot_id, allow_queued).await
+    }
+
+    // A cooldown recheck runs inside an existing team. It must never start
+    // a new session or target a replacement session after shutdown.
+    pub(crate) async fn restart_in_session(
+        &self,
+        expected: &TeamSession,
+        slot_id: &str,
+        allow_queued: bool,
+    ) -> Result<(), TeamError> {
+        let team_id = expected.team_id();
+        let user_id = expected.user_id();
+        let session = self
+            .capture_published_session(expected)
+            .ok_or_else(|| TeamError::SessionNotFound(team_id.to_owned()))?;
         let agent = session.scheduler().get_agent(slot_id).await?;
         let service = self
             .self_ref
@@ -3865,6 +3916,8 @@ impl TeamSessionService {
         team_id: &str,
         caller_slot_id: &str,
         command: String,
+        label: Option<String>,
+        verify_task_id: Option<String>,
         cwd: Option<String>,
         exclusive_resource: Option<String>,
         timeout_secs: Option<u64>,
@@ -3874,13 +3927,29 @@ impl TeamSessionService {
         let locks = Arc::clone(session.resource_locks());
         let session_weak = Arc::downgrade(&session);
         let slot_for_cb = caller_slot_id.to_owned();
+        let verification = if let Some(id) = verify_task_id.as_deref() {
+            if cwd.is_some() || !Self::auto_dispatch_enabled(&session) || session.orchestration.checking(caller_slot_id)
+            {
+                return Err(TeamError::InvalidRequest(
+                    "Snapshot verification requires active auto-dispatch, no cwd and no attached checks".into(),
+                ));
+            }
+            let check = session
+                .task_board()
+                .begin_verification(team_id, id, caller_slot_id, session.team_workspace())
+                .await?;
+            Some(Arc::new(check))
+        } else {
+            None
+        };
+        let cwd = verification.as_ref().map(|v| v.cwd()).or(cwd);
         let req = crate::check_runner::RunCheckRequest {
             team_id: team_id.to_owned(),
             workspace: session.team_workspace().to_owned(),
             slot_id: caller_slot_id.to_owned(),
             command,
             cwd,
-            label: None,
+            label,
             tail_lines: tail_lines
                 .unwrap_or(crate::check_runner::DEFAULT_CHECK_TAIL_LINES)
                 .clamp(10, 400),
@@ -3889,13 +3958,80 @@ impl TeamSessionService {
                 .clamp(5, 1800),
             exclusive_resource,
         };
+        let check_key = generate_id();
+        let task_id = session
+            .work_coordinator()
+            .slot_snapshot(caller_slot_id)
+            .and_then(|s| s.active_task_id);
+        if verification.is_none() {
+            session.orchestration.register_check(
+                check_key.clone(),
+                caller_slot_id,
+                task_id,
+                &req.command,
+                req.exclusive_resource.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            );
+        }
+        let start_session = session_weak.clone();
+        let start_key = check_key.clone();
+        let on_start = move || {
+            if let Some(sess) = start_session.upgrade() {
+                sess.orchestration.start_check(&start_key);
+            }
+        };
         let on_complete: crate::check_runner::CheckCompletionCallback = Arc::new(move |completion| {
+            let check_key = check_key.clone();
+            let verification = verification.clone();
             let session_weak = session_weak.clone();
             let slot_id = slot_for_cb.clone();
             Box::pin(async move {
                 let Some(sess) = session_weak.upgrade() else {
                     return;
                 };
+                if let Some(check) = verification {
+                    let id = check.id().to_owned();
+                    let outcome = sess.task_board().finish_verification(check, &completion).await;
+                    let note = match outcome {
+                        Ok(Some(task)) => {
+                            if task.status == crate::types::TaskStatus::Completed
+                                && !task.blocks.is_empty()
+                                && let Some(service) = sess.service_upgrade()
+                                && let Ok(tasks) = sess.scheduler().list_tasks().await
+                            {
+                                let sender = sess
+                                    .scheduler()
+                                    .find_lead_slot_id()
+                                    .await
+                                    .unwrap_or_else(|| slot_id.clone());
+                                for downstream in tasks.iter().filter(|t| task.blocks.contains(&t.id)) {
+                                    crate::mcp::server::maybe_notify_task_owner(
+                                        sess.scheduler(),
+                                        &Arc::downgrade(&service),
+                                        sess.team_id(),
+                                        &sender,
+                                        downstream,
+                                        "unblock",
+                                    )
+                                    .await;
+                                }
+                            }
+                            format!(
+                                "Task {id}: {}. Check {}. See {}. Escalated repairs require Lead review before reassignment.",
+                                task.verification().unwrap_or("updated"),
+                                completion.check_id,
+                                completion.log_path.display()
+                            )
+                        }
+                        Ok(None) => format!("Task {id} changed. Ignored stale verification {}.", completion.check_id),
+                        Err(e) => format!("Task {id} verification could not be recorded. Lead review required: {e}"),
+                    };
+                    sess.orchestration.note(format!("verification/{id}"), note);
+                    if let Some(service) = sess.service_upgrade() {
+                        let _ = service.try_auto_dispatch_team(sess.team_id()).await;
+                    }
+                    return;
+                }
+                sess.orchestration.checks.remove(&check_key);
                 let body = crate::check_runner::format_check_completion_message(&completion);
                 let summary = format!(
                     "Check {} {} ({} ms)",
@@ -3917,12 +4053,20 @@ impl TeamSessionService {
                         "failed to deliver team_run_check completion to caller slot"
                     );
                 }
+                if sess.scheduler().find_lead_slot_id().await.as_deref() != Some(&slot_id) {
+                    sess.orchestration
+                        .note(format!("check/{}", completion.check_id), format!("{slot_id} {summary}"));
+                }
+                if let Some(service) = sess.service_upgrade() {
+                    let _ = service.try_auto_dispatch_team(sess.team_id()).await;
+                }
             })
         });
-        let started = crate::check_runner::spawn_background_check(req, locks, on_complete);
+        let started = crate::check_runner::spawn_tracked_check(req, locks, on_start, on_complete);
         Ok(serde_json::json!({
             "status": "running",
             "check_id": started.check_id,
+            "verify_task_id": verify_task_id,
             "log_path": started.log_path.to_string_lossy(),
             "exclusive_resource": started.exclusive_resource,
         }))
@@ -4141,7 +4285,11 @@ impl TeamSessionService {
             let tasks = session.scheduler().list_tasks().await?;
             let candidates = agents
                 .iter()
-                .filter(|agent| !unavailable.contains(&agent.slot_id))
+                .filter(|agent| {
+                    !unavailable.contains(&agent.slot_id)
+                        && !session.orchestration.checking(&agent.slot_id)
+                        && !session.orchestration.defer_until.contains_key(&agent.slot_id)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             let assignments = crate::dispatcher::select_ready_dispatch_assignments_with_suspended_slots(
@@ -4385,18 +4533,35 @@ impl TeamSessionService {
         let lead_conversation_id = previous_lead.conversation_id.clone();
         let previous_backend = previous_lead.backend.clone();
         let previous_model = previous_lead.model.clone();
-        // Validate the target backend before touching anything. Only the runtime
-        // config is patched (the conversation keeps its type), so the new backend
-        // must run on the same agent type as the current one.
+        // ACP and Antigravity both persist a session anchor, but require distinct
+        // conversation types. Other cross-runtime switches remain unsupported.
+        use aionui_common::AgentType;
         let previous_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &previous_backend).await?;
         let previous_type = agent_type_for_backend(previous_metadata.as_ref(), &previous_backend)?;
         let new_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &new_backend).await?;
         let new_type = agent_type_for_backend(new_metadata.as_ref(), &new_backend)?;
-        if new_type != previous_type {
+        let native_switch = matches!(
+            (previous_type, new_type),
+            (AgentType::Acp, AgentType::Antigravity)
+                | (AgentType::Antigravity, AgentType::Acp | AgentType::Antigravity)
+        );
+        if new_type != previous_type && !native_switch {
             return Err(TeamError::InvalidRequest(format!(
                 "cannot switch the Lead from {previous_backend} to {new_backend}: different agent types"
             )));
         }
+        let destination = if native_switch {
+            Some(
+                new_metadata
+                    .as_ref()
+                    .filter(|m| m.enabled && m.last_check_status.as_deref() != Some("missing"))
+                    .ok_or_else(|| {
+                        TeamError::InvalidRequest(format!("Lead provider {new_backend} is missing or disabled"))
+                    })?,
+            )
+        } else {
+            None
+        };
         let new_model = match req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             Some(model) => model.to_owned(),
             None if new_backend == previous_backend => previous_model.clone(),
@@ -4405,8 +4570,10 @@ impl TeamSessionService {
                 .and_then(spawn_support::catalog_default_model)
                 .unwrap_or_default(),
         };
-        self.require_context_reset_support(user_id, team_id, &previous_lead)
-            .await?;
+        if previous_type != AgentType::Antigravity {
+            self.require_context_reset_support(user_id, team_id, &previous_lead)
+                .await?;
+        }
         // The new CLI needs its own auto-approve mode id; keeping the old
         // backend's id could leave the Lead waiting on a permission prompt.
         let new_session_mode = session_mode_for_backend(&new_backend, new_type, new_metadata.as_ref());
@@ -4491,49 +4658,78 @@ impl TeamSessionService {
         // this fails, roll back and leave the Lead untouched.
         team.agents[lead_idx].backend = new_backend.clone();
         team.agents[lead_idx].model = new_model.clone();
+        if let Some(metadata) = destination {
+            let lead = &mut team.agents[lead_idx];
+            lead.conversation_type = Some(new_type.serde_name().to_owned());
+            lead.cli_path = None;
+            if lead.assistant_id.as_deref().is_some_and(|id| id.starts_with("bare:")) {
+                lead.assistant_id = Some(format!("bare:{}", metadata.id));
+            }
+        }
         let updated_lead = team.agents[lead_idx].clone();
         let agents_json = serde_json::to_string(&team.agents)?;
-        if let Err(error) = self
-            .conversation_port
-            .patch_runtime_config(&lead_conversation_id, config_patch)
-            .await
-        {
-            abort_gate();
-            return Err(error);
-        }
-        let persisted = match self
-            .provisioner()
-            .update_session_mode_seed(&updated_lead, &new_session_mode)
-            .await
-        {
-            Ok(()) => self
-                .repo
-                .update_team(
-                    user_id,
-                    team_id,
-                    &UpdateTeamParams {
-                        agents: Some(agents_json),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(TeamError::from),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = persisted {
-            let previous_mode = session_mode_for_backend(&previous_backend, previous_type, previous_metadata.as_ref());
-            let _ = self
+        if let Some(metadata) = destination {
+            let change = aionui_db::LeadRuntimeSwitch {
+                slot: &lead_slot_id,
+                conversation: &lead_conversation_id,
+                previous_type: previous_type.serde_name(),
+                previous_backend: &previous_backend,
+                agent_type: new_type.serde_name(),
+                backend: &new_backend,
+                model: &new_model,
+                mode: &new_session_mode,
+                agent_id: &metadata.id,
+                agent_source: &metadata.agent_source,
+                assistant_id: updated_lead.assistant_id.as_deref(),
+                agents_json: &agents_json,
+            };
+            if let Err(error) = self.repo.switch_lead_runtime(user_id, team_id, change).await {
+                abort_gate();
+                return Err(error.into());
+            }
+        } else {
+            if let Err(error) = self
                 .conversation_port
-                .patch_runtime_config(&lead_conversation_id, rollback_patch)
-                .await;
-            let _ = self
+                .patch_runtime_config(&lead_conversation_id, config_patch)
+                .await
+            {
+                abort_gate();
+                return Err(error);
+            }
+            let persisted = match self
                 .provisioner()
-                .update_session_mode_seed(&previous_lead, &previous_mode)
-                .await;
-            abort_gate();
-            return Err(error);
+                .update_session_mode_seed(&updated_lead, &new_session_mode)
+                .await
+            {
+                Ok(()) => self
+                    .repo
+                    .update_team(
+                        user_id,
+                        team_id,
+                        &UpdateTeamParams {
+                            agents: Some(agents_json),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(TeamError::from),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = persisted {
+                let previous_mode =
+                    session_mode_for_backend(&previous_backend, previous_type, previous_metadata.as_ref());
+                let _ = self
+                    .conversation_port
+                    .patch_runtime_config(&lead_conversation_id, rollback_patch)
+                    .await;
+                let _ = self
+                    .provisioner()
+                    .update_session_mode_seed(&previous_lead, &previous_mode)
+                    .await;
+                abort_gate();
+                return Err(error);
+            }
         }
-
         // Point of no return: kill, clear the anchor, and always re-attach.
         self.task_manager
             .kill_and_wait(&lead_conversation_id, Some(AgentKillReason::TeamContextReset))
@@ -4554,10 +4750,7 @@ impl TeamSessionService {
         let mut divider_message = format!("Lead switched to {new_backend} · {model_label} · handoff saved");
         let mut runtime_status = TeamContextResetRuntimeStatus::Ready;
         if let (Some(sess), Some((_gate, lease))) = (session, rebuild) {
-            if let Err(error) = sess
-                .update_agent_backend_and_model(&lead_slot_id, &new_backend, &new_model)
-                .await
-            {
+            if let Err(error) = sess.update_agent_runtime(&updated_lead).await {
                 warn!(team_id, slot_id = %lead_slot_id, %error, "lead switch could not update the live roster");
             }
             if previous_backend != new_backend || previous_model != new_model {
@@ -4579,6 +4772,10 @@ impl TeamSessionService {
             sess.set_pending_handoff_state(&lead_slot_id, markdown);
             let _ = sess.scheduler().require_role_prompt(&lead_slot_id).await;
 
+            // The roster is committed and the attach lease protects this slot.
+            // Both attach outcomes re-acquire the membership lock when publishing
+            // session status, so retaining it here deadlocks the switch request.
+            drop(_guard);
             if let Some(service) = self.self_ref.upgrade() {
                 self.broadcast_agent_runtime_status(
                     user_id,
@@ -5143,6 +5340,103 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(statuses, vec!["pending", "ready", "pending", "ready"]);
+    }
+
+    #[tokio::test]
+    async fn recovering_switched_worker_restarts_only_worker_and_lead_can_recheck_via_mcp() {
+        use crate::claude_quota::{Account, Scope};
+        use crate::service::spawn_support::tests::agent_metadata_row;
+        use crate::types::TeammateRole;
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let repo = Arc::new(aionui_db::SqliteTeamRepository::new(db.pool().clone()));
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _conv, broadcaster) = crate::test_utils::workspace_harness::setup_with_team_storage(
+            repo.clone(),
+            vec![agent_metadata_row("claude", Some("bypassPermissions"))],
+            task_manager.clone(),
+        );
+        let user = "system_default_user";
+        let mut request = two_agent_team_request("Worker recovery");
+        request.agents[1].backend = Some("claude".into());
+        let created = svc.create_team(user, request).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role != "teammate")
+            .unwrap();
+        repo.record_capacity_window(
+            user,
+            &created.id,
+            aionui_db::TeamCapacityWindow {
+                slot: &worker.slot_id,
+                backend: "claude",
+                model: &worker.model,
+                until: now_ms() + 3600000,
+                claude_account: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+        svc.ensure_session(user, &created.id).await.unwrap();
+        let session = svc.published_session(&created.id).unwrap();
+        task_manager.insert_mode_agent(&worker.conversation_id);
+        task_manager.reset_kills();
+        let switched = Some(Account {
+            number: 1,
+            exhausted: false,
+            usage_verified: true,
+        });
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            session.recheck_claude_quota(Scope::Workers, std::future::ready(switched)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.cleared, vec![worker.slot_id.clone()]);
+        assert_eq!(task_manager.kills(), vec![worker.conversation_id.clone()]);
+        assert!(
+            repo.active_capacity_windows(user, &created.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            broadcaster
+                .events_by_name("team.agentRuntimeStatusChanged")
+                .iter()
+                .any(|e| e.data["slot_id"] == worker.slot_id && e.data["status"] == "ready")
+        );
+        let weak = Arc::downgrade(&svc);
+        for (slot, role, allowed) in [
+            (&worker.slot_id, TeammateRole::Teammate, false),
+            (&worker.slot_id, TeammateRole::Lead, false),
+            (&lead.slot_id, TeammateRole::Lead, true),
+        ] {
+            let result = crate::mcp::server::dispatch_tool(
+                "team_clear_worker_cooldowns",
+                &serde_json::json!({}),
+                session.scheduler(),
+                &weak,
+                &created.id,
+                slot,
+                role,
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed);
+            if let Ok(json) = result {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                    serde_json::json!({"cleared":[],"retained":{}})
+                );
+            }
+        }
+        assert_eq!(task_manager.kills().len(), 1);
+        svc.stop_session(user, &created.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -6729,6 +7023,37 @@ mod tests {
         assert_eq!(extra["backend"], "codex");
         assert_eq!(extra["session_mode"], "codex-full-auto");
         assert_eq!(extra["agent_id"], "agent-codex");
+    }
+
+    #[tokio::test]
+    async fn active_lead_switch_finishes_when_attach_refreshes_membership() {
+        use crate::service::spawn_support::tests::agent_metadata_row;
+        let (svc, ..) = crate::test_utils::workspace_harness::setup_with_agent_metadata_rows(vec![agent_metadata_row(
+            "codex",
+            Some("codex-full-auto"),
+        )]);
+        let team = svc
+            .create_team("user-test", single_agent_team_request("Active Lead"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &team.id).await.unwrap();
+        let switched = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            svc.switch_lead_provider(
+                "user-test",
+                &team.id,
+                aionui_api_types::SwitchLeadProviderRequest {
+                    backend: "codex".into(),
+                    model: None,
+                    reason: None,
+                    force_now: false,
+                },
+            ),
+        )
+        .await
+        .expect("Lead attach must not wait on its own membership lock")
+        .unwrap();
+        assert!(matches!(switched.runtime_status, TeamContextResetRuntimeStatus::Ready));
     }
 
     #[tokio::test]

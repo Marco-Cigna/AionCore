@@ -518,6 +518,7 @@ mod tests {
         let (emitter, bc) = make_emitter();
         emitter.broadcast_task_changed(
             TeamTaskResponse {
+                verification: None,
                 unresolved_dependencies: None,
                 id: "tk1".into(),
                 team_id: "team-1".into(),

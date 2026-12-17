@@ -889,7 +889,7 @@ impl SlotWorkCoordinator {
         let Some(slot) = state.slots.get_mut(slot_id) else {
             return false;
         };
-        if !slot.quota_retry_at_ms.is_some_and(|at| at <= deadline) {
+        if slot.quota_retry_at_ms.is_none_or(|at| at > deadline) {
             return false;
         }
         slot.quota_retry_at_ms = None;

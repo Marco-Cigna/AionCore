@@ -78,6 +78,7 @@ pub enum TeamToolName {
     TeamSpawnAgent,
     TeamRenameAgent,
     TeamClearAgentContext,
+    TeamClearWorkerCooldowns,
     TeamShutdownAgent,
 }
 
@@ -97,6 +98,7 @@ impl TeamToolName {
             Self::TeamSpawnAgent => "team_spawn_agent",
             Self::TeamRenameAgent => "team_rename_agent",
             Self::TeamClearAgentContext => "team_clear_agent_context",
+            Self::TeamClearWorkerCooldowns => "team_clear_worker_cooldowns",
             Self::TeamShutdownAgent => "team_shutdown_agent",
         }
     }
@@ -116,6 +118,7 @@ impl TeamToolName {
             "team_spawn_agent" => Self::TeamSpawnAgent,
             "team_rename_agent" => Self::TeamRenameAgent,
             "team_clear_agent_context" => Self::TeamClearAgentContext,
+            "team_clear_worker_cooldowns" => Self::TeamClearWorkerCooldowns,
             "team_shutdown_agent" => Self::TeamShutdownAgent,
             _ => return None,
         })
@@ -406,6 +409,14 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "task_class": { "type": "string", "enum": ["mechanical", "standard", "complex"], "description": "Difficulty class for model/effort routing" },
                     "requires_review": { "type": "boolean", "description": "When true, completing the task triggers an independent review gate" },
                     "exclusive_resource": { "type": "string", "description": "Optional team-level exclusive resource lock name (e.g. gradle, game-client)" },
+                    "workstreams": {
+                        "type":"array","minItems":1,"maxItems":32,
+                        "description":"Lead only. Create linked milestones atomically. Each after index refers to an earlier item (zero based). Root becomes final integration requiring all items. Omit owner and blocked_by.",
+                        "items":{"type":"object","required":["subject"],"additionalProperties":false,"properties":{
+                            "subject":{"type":"string"},"description":{"type":"string"},"after":{"type":"array","items":{"type":"integer","minimum":0}},
+                            "kind":{"type":"string"},"task_class":{"type":"string"},"contract":{"type":"object"},"exclusive_resource":{"type":"string"}
+                        }}
+                    },
                     "contract": {
                         "type": "object",
                         "description": "Structured task contract rendered into the worker's session prefix",
@@ -507,6 +518,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "command": { "type": "string", "description": "Shell command to run (e.g. cargo test -p aionui-team)" },
                     "cwd": { "type": "string", "description": "Optional working directory (defaults to team workspace)" },
                     "label": { "type": "string", "description": "Short label identifying this check" },
+                    "verify_task_id":{"type":"string","description":"Opt-in final validation of your in-progress task on a separate Git snapshot. Use relative commands, no cwd. A pass completes it, failure queues repair. Omit for exploratory checks."},
                     "tail_lines": { "type": "integer", "minimum": 10, "maximum": 500, "description": "Number of trailing log lines returned on exit (default 80)" },
                     "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to allow the command to run (default 600)" },
                     "exclusive_resource": { "type": "string", "description": "Optional shared resource lock name to acquire before running (e.g. gradle, game-client)" }
@@ -598,6 +610,15 @@ fn tool_specs() -> Vec<TeamToolSpec> {
             input_summary: "slot_id",
         },
         TeamToolSpec {
+            name: TeamToolName::TeamClearWorkerCooldowns,
+            permission: TeamToolPermission::LeadOnly,
+            description: "Recheck this team's Claude workers after a local account switch. Clear stale cooldowns and resume eligible queued work. Active limits and busy workers are protected. Lead only.",
+            input_schema: json!({"type":"object","additionalProperties":false,"properties":{}}),
+            cli_command: &["clear-worker-cooldowns"],
+            when: "Recheck blocked Claude workers after an account switch",
+            input_summary: "{}",
+        },
+        TeamToolSpec {
             name: TeamToolName::TeamShutdownAgent,
             permission: TeamToolPermission::LeadOnly,
             description: "Initiate shutdown of a teammate. Lead only. Sends a shutdown_request to the target agent.",
@@ -625,7 +646,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 14);
+        assert_eq!(descriptors.len(), 15);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -661,6 +682,7 @@ mod tests {
             ("team_spawn_agent", vec!["spawn-agent"]),
             ("team_rename_agent", vec!["rename-agent"]),
             ("team_clear_agent_context", vec!["clear-agent-context"]),
+            ("team_clear_worker_cooldowns", vec!["clear-worker-cooldowns"]),
             ("team_shutdown_agent", vec!["shutdown-agent"]),
         ];
         for (tool, path) in cases {
@@ -679,6 +701,7 @@ mod tests {
         assert!(!names.contains(&"team_spawn_agent".to_owned()));
         assert!(!names.contains(&"team_rename_agent".to_owned()));
         assert!(!names.contains(&"team_clear_agent_context".to_owned()));
+        assert!(!names.contains(&"team_clear_worker_cooldowns".to_owned()));
         assert!(!names.contains(&"team_shutdown_agent".to_owned()));
         assert!(!names.contains(&"team_interrupt_agent".to_owned()));
         assert!(names.contains(&"team_read_messages".to_owned()));

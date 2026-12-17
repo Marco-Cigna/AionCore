@@ -1,3 +1,5 @@
+mod orchestration;
+use orchestration::Orchestration;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -10,12 +12,13 @@ use aionui_api_types::{
     TeamQueuedPolicy, TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
 use aionui_common::{AgentKillReason, TimestampMs, generate_id, now_ms};
-use aionui_db::ITeamRepository;
 use aionui_db::models::TeamTurnUsageRow;
+use aionui_db::{ITeamRepository, TeamCapacityWindow};
 use aionui_realtime::EventBroadcaster;
 use dashmap::DashMap;
 use tracing::{info, warn};
 
+use crate::claude_quota::{RecoveryReport, Scope as QuotaScope};
 use crate::error::TeamError;
 use crate::event_loop::EventLoopRegistry;
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TeamEventEmitter};
@@ -125,6 +128,7 @@ pub struct TeamSession {
     slash_command_port: Arc<dyn NativeSlashCommandPort>,
     team_run_manager: Arc<TeamRunManager>,
     work_coordinator: Arc<SlotWorkCoordinator>,
+    claude_quota_lock: tokio::sync::Mutex<()>,
     /// Owner user_id for this team — needed when spawn_agent creates a
     /// new conversation (conversations are scoped per user).
     user_id: String,
@@ -151,6 +155,7 @@ pub struct TeamSession {
     last_wake_board_snapshots: DashMap<String, WakeTaskBoardSnapshot>,
     /// Named exclusive locks for shared build/test/DB resources (Phase 3.4).
     resource_locks: Arc<TeamResourceLocks>,
+    pub(crate) orchestration: Orchestration,
     /// Per-worker task-session fingerprint `(task_id, backend, model)` for task-scoped sessions (Phase 2.1).
     task_session_fingerprints: DashMap<String, (String, String, String)>,
     /// One-shot `state.md` handoff summary injected into a slot's next wake after rotation/switch (Phase 2.2/7.3).
@@ -228,6 +233,7 @@ impl TeamSession {
         ));
         let mailbox = Arc::new(Mailbox::new_for_user(repo.clone(), user_id.clone()).with_events(emitter.clone()));
         let task_board = Arc::new(TaskBoard::new_for_user(repo.clone(), user_id.clone()).with_events(emitter.clone()));
+        task_board.recover_verifications(&team.id).await?;
         let member_runtimes = Arc::new(MemberRuntimeRegistry::new(generate_id()));
         let team_run_manager = Arc::new(TeamRunManager::new(team.id.clone(), emitter.clone()));
         let work_coordinator = Arc::new(SlotWorkCoordinator::new(
@@ -289,6 +295,7 @@ impl TeamSession {
             slash_command_port: Arc::new(NoopNativeSlashCommandPort),
             team_run_manager,
             work_coordinator,
+            claude_quota_lock: tokio::sync::Mutex::new(()),
             user_id,
             service,
             broadcaster,
@@ -297,6 +304,7 @@ impl TeamSession {
             prompt_dump,
             last_wake_board_snapshots: DashMap::new(),
             resource_locks: Arc::new(TeamResourceLocks::new()),
+            orchestration: Orchestration::default(),
             task_session_fingerprints: DashMap::new(),
             pending_handoff_state: DashMap::new(),
             last_idle_at: DashMap::new(),
@@ -522,7 +530,10 @@ impl TeamSession {
                     } else {
                         self.last_wake_board_snapshots.get(slot_id).map(|entry| entry.clone())
                     };
-                    let handoff_state_md = self.take_pending_handoff_state(slot_id);
+                    let mut handoff_state_md = self.take_pending_handoff_state(slot_id);
+                    if agent.role == TeammateRole::Lead && handoff_state_md.is_none() && prev_snapshot.is_none() {
+                        handoff_state_md = self.resume_summary(&tasks).await;
+                    }
                     let role_template_prompt = if agent.role == TeammateRole::Teammate {
                         let matched_template = active_task
                             .and_then(|t| crate::dispatcher::resolve_template_for_kind(&eff_settings, t.kind))
@@ -550,7 +561,7 @@ impl TeamSession {
                         role_template_prompt: role_template_prompt.as_deref(),
                         active_task,
                     };
-                    let (wake_body, next_snapshot) = build_wake_payload_with_extras(
+                    let (mut wake_body, next_snapshot) = build_wake_payload_with_extras(
                         &agent,
                         &tasks,
                         &claimed_unread,
@@ -560,6 +571,9 @@ impl TeamSession {
                         &extras,
                     );
                     self.last_wake_board_snapshots.insert(slot_id.to_owned(), next_snapshot);
+                    if agent.role == TeammateRole::Lead {
+                        wake_body.push_str(&self.lead_briefing(&tasks, needs_role_prompt).await);
+                    }
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
                         let role_prompt = match agent.role {
@@ -899,6 +913,59 @@ impl TeamSession {
         let commit = self
             .commit_persisted_enqueue(&lease, mailbox_message.id.clone())
             .await?;
+        // Show a local acknowledgement while the existing Lead turn is busy.
+        // Never cancel the current turn or create a second model invocation.
+        if agent.role == TeammateRole::Lead
+            && commit.slot.active_batch.is_some()
+            && let Some(session) = self
+                .service
+                .upgrade()
+                .and_then(|svc| svc.capture_published_session(self))
+        {
+            let target = slot_id.to_owned();
+            tokio::spawn(async move {
+                let snapshot = session.work_coordinator.snapshot();
+                let running = snapshot
+                    .slots
+                    .iter()
+                    .filter(|s| s.slot_id != target && s.active_batch.is_some())
+                    .count();
+                let checks = session.orchestration.checks.len();
+                let waiting = snapshot
+                    .slots
+                    .iter()
+                    .filter(|s| s.slot_id != target && s.quota_retry_at_ms.is_some_and(|at| at > now_ms()))
+                    .count();
+                let notice = format!(
+                    "Message queued for the Lead · {running} active workers · {checks} checks · {waiting} waiting for capacity"
+                );
+                if let Err(error) = session.project_team_system_divider(&target, notice).await {
+                    warn!(team_id=%session.team.id,%error,"queued Lead message status unavailable");
+                }
+            });
+        }
+        // Do not hold up the send acknowledgement on a local usage lookup or
+        // runtime restart. A Lead of any provider may have blocked Claude workers.
+        if self.user_id == "system_default_user"
+            && self
+                .work_coordinator
+                .snapshot()
+                .slots
+                .iter()
+                .any(|s| s.quota_retry_at_ms.is_some())
+            && let Some(session) = self.service.upgrade().and_then(|s| s.capture_published_session(self))
+        {
+            tokio::spawn(async move {
+                let scope = if agent.role == TeammateRole::Lead {
+                    QuotaScope::Team
+                } else {
+                    QuotaScope::Direct(&agent.slot_id)
+                };
+                session
+                    .recheck_claude_quota(scope, crate::claude_quota::current())
+                    .await;
+            });
+        }
         self.event_loops.notify(slot_id);
         let snapshot = self.work_coordinator.snapshot();
         let run = self
@@ -1725,10 +1792,7 @@ impl TeamSession {
         let team_id = self.team.id.clone();
         let slot_id = slot_id.to_owned();
         tokio::spawn(async move {
-            match service
-                .restart_agent_runtime_for_mcp_refresh(&user_id, &team_id, &slot_id)
-                .await
-            {
+            match service.restart_queued_agent_runtime(&user_id, &team_id, &slot_id).await {
                 Ok(()) => session
                     .work_coordinator
                     .settle_mcp_refresh_claim(&slot_id, &fingerprint),
@@ -1976,15 +2040,8 @@ impl TeamSession {
         self.scheduler.update_agent_model(slot_id, model).await
     }
 
-    pub async fn update_agent_backend_and_model(
-        &self,
-        slot_id: &str,
-        backend: &str,
-        model: &str,
-    ) -> Result<(), TeamError> {
-        self.scheduler
-            .update_agent_backend_and_model(slot_id, backend, model)
-            .await
+    pub async fn update_agent_runtime(&self, agent: &TeamAgent) -> Result<(), TeamError> {
+        self.scheduler.update_agent_runtime(agent).await
     }
 
     pub fn team_workspace(&self) -> &str {
@@ -2086,8 +2143,154 @@ impl TeamSession {
             .await?)
     }
 
+    pub(crate) async fn recheck_claude_quota(
+        &self,
+        scope: QuotaScope<'_>,
+        lookup: impl std::future::Future<Output = Option<crate::claude_quota::Account>>,
+    ) -> RecoveryReport {
+        let mut report = RecoveryReport::default();
+        if self.user_id != "system_default_user" {
+            return report;
+        }
+        let guard = self.claude_quota_lock.lock().await;
+        let mut blocked = self
+            .scheduler
+            .list_agents()
+            .await
+            .into_iter()
+            .filter_map(|agent| {
+                let selected = match scope {
+                    QuotaScope::Team => true,
+                    QuotaScope::Workers => agent.role == TeammateRole::Teammate,
+                    QuotaScope::Direct(slot) => agent.slot_id == slot,
+                };
+                if !selected || agent.backend != "claude" {
+                    return None;
+                }
+                let until = self.work_coordinator.slot_snapshot(&agent.slot_id)?.quota_retry_at_ms?;
+                Some((agent, until))
+            })
+            .collect::<Vec<_>>();
+        if blocked.is_empty() {
+            return report;
+        }
+        blocked.sort_by_key(|(agent, _)| agent.role != TeammateRole::Lead);
+        let active = if blocked.iter().any(|(_, until)| *until > now_ms()) {
+            lookup.await
+        } else {
+            None
+        };
+        let mut released_worker = false;
+        for (agent, until) in blocked {
+            let slot = &agent.slot_id;
+            if self
+                .work_coordinator
+                .slot_snapshot(slot)
+                .is_some_and(|s| s.active_batch.is_some())
+            {
+                report.retained.insert(slot.clone(), "active turn");
+                continue;
+            }
+            let outcome = if until <= now_ms() {
+                Ok(self.work_coordinator.clear_expired_quota(slot))
+            } else {
+                let Some(account) = active else {
+                    report.retained.insert(slot.clone(), "account unavailable");
+                    continue;
+                };
+                if account.exhausted {
+                    report.retained.insert(slot.clone(), "usage limit active");
+                    continue;
+                }
+                if agent.role == TeammateRole::Teammate && !account.usage_verified {
+                    report.retained.insert(slot.clone(), "usage unavailable");
+                    continue;
+                }
+                self.release_claude_slot(&agent, until, account.number).await
+            };
+            match outcome {
+                Ok(true) => {
+                    info!(team_id=%self.team.id, slot_id=%slot, "Claude cooldown released");
+                    self.event_loops.notify(slot);
+                    released_worker |= agent.role == TeammateRole::Teammate;
+                    report.cleared.push(slot.clone());
+                }
+                Ok(false) => {
+                    report
+                        .retained
+                        .insert(slot.clone(), "unchanged, unknown or newer limit");
+                }
+                Err(error) => {
+                    warn!(team_id=%self.team.id, slot_id=%slot, %error, "Claude cooldown recovery deferred");
+                    report.retained.insert(slot.clone(), "worker busy or recovery failed");
+                }
+            }
+        }
+        drop(guard);
+        if released_worker
+            && let Some(service) = self.service.upgrade()
+            && service.capture_published_session(self).is_some()
+            && let Err(error) = service.try_auto_dispatch_team(&self.team.id).await
+        {
+            warn!(team_id=%self.team.id, %error, "Could not dispatch after Claude recovery");
+        }
+        report
+    }
+
+    async fn release_claude_slot(&self, agent: &TeamAgent, until: i64, account: u32) -> Result<bool, TeamError> {
+        let slot = &agent.slot_id;
+        let window = TeamCapacityWindow {
+            slot,
+            backend: &agent.backend,
+            model: &agent.model,
+            until,
+            claude_account: Some(account),
+        };
+        if !self
+            .repo
+            .can_release_switched_claude_window(&self.user_id, &self.team.id, window)
+            .await?
+        {
+            return Ok(false);
+        }
+        // Keep pending work gated until the replacement CLI has picked up the
+        // new login. The queued restart refuses to interrupt an active turn.
+        if let Some(service) = self.service.upgrade() {
+            if service.capture_published_session(self).is_none() {
+                return Ok(false);
+            }
+            let current = self.scheduler.get_agent(slot).await?;
+            if current.backend != agent.backend || current.model != agent.model || current.role != agent.role {
+                return Ok(false);
+            }
+            service.restart_in_session(self, slot, true).await?;
+            if service.capture_published_session(self).is_none() {
+                return Ok(false);
+            }
+        } else if !self.service.ptr_eq(&Weak::new()) {
+            // A previously published service has shut down during the check.
+            return Ok(false);
+        }
+        Ok(self
+            .repo
+            .release_switched_claude_window(&self.user_id, &self.team.id, window)
+            .await?
+            && self.work_coordinator.clear_quota_before(slot, until))
+    }
+
     pub(crate) async fn persist_quota(&self, slot: &str, until: i64) -> Result<(), TeamError> {
         let source = self.scheduler.get_agent(slot).await?;
+        let local_claude = source.backend == "claude" && self.user_id == "system_default_user";
+        let _guard = if local_claude {
+            Some(self.claude_quota_lock.lock().await)
+        } else {
+            None
+        };
+        let account = if local_claude {
+            crate::claude_quota::current().await.map(|a| a.number)
+        } else {
+            None
+        };
         for agent in self.scheduler.list_agents().await {
             // An identical configured assistant, backend, executable and model
             // share the same routing configuration. Unknown identities stay local.
@@ -2111,10 +2314,13 @@ impl TeamSession {
                 .record_capacity_window(
                     &self.user_id,
                     &self.team.id,
-                    &agent.slot_id,
-                    &agent.backend,
-                    &agent.model,
-                    deadline,
+                    TeamCapacityWindow {
+                        slot: &agent.slot_id,
+                        backend: &agent.backend,
+                        model: &agent.model,
+                        until: deadline,
+                        claude_account: account,
+                    },
                 )
                 .await?;
             self.event_loops.notify(&agent.slot_id);
@@ -2126,46 +2332,7 @@ impl TeamSession {
         &self,
         notified: &mut std::collections::HashSet<String>,
     ) -> Result<(), TeamError> {
-        if self.efficiency_settings().paused {
-            return Ok(());
-        }
-        let cutoff = now_ms() - 60_000;
-        let rows = self.repo.stalled_receipts(&self.user_id, &self.team.id, cutoff).await?;
-        notified.retain(|id| rows.iter().any(|(receipt, _, _)| receipt == id));
-        let Some(lead) = self.scheduler.find_lead_slot_id().await else {
-            return Ok(());
-        };
-        let mut notices = Vec::new();
-        for (id, task, slot) in &rows {
-            if !notified.contains(id)
-                && self.work_coordinator.slot_snapshot(slot).is_none_or(|s| {
-                    s.quota_retry_at_ms.is_none()
-                        && s.state != crate::work_coordinator::SlotPhase::Paused
-                        && s.active_batch.is_none()
-                        && s.idle_since_ms.is_none_or(|idle| idle <= cutoff)
-                })
-            {
-                notices.push((id, format!(
-                    "Task {task} is assigned to {slot} with no active turn. Inspect the queue, approval state and saved work. Resume or reassign the remaining work."
-                )));
-            }
-        }
-        if !notices.is_empty() {
-            let content = notices
-                .iter()
-                .map(|(_, line)| line.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.enqueue_worker_notice(
-                &lead,
-                &content,
-                "Assignments needing follow-up",
-                WorkSource::DeliveryFailureNotification,
-            )
-            .await?;
-            notified.extend(notices.into_iter().map(|(id, _)| id.clone()));
-        }
-        Ok(())
+        self.inspect_assignments(notified, now_ms()).await
     }
 
     pub(crate) async fn enqueue_assignment(&self, slot: &str, receipt: &str) -> Result<(), TeamError> {
@@ -3409,6 +3576,431 @@ mod tests {
         assert_eq!(state.messages[0].to_agent_id, "lead-1");
         assert_eq!(state.messages[0].from_agent_id, "user");
         assert_eq!(state.messages[0].content, "Hello team");
+        session.stop();
+    }
+
+    async fn quota_fixture(
+        team: Team,
+        limits: &[(&str, Option<u32>)],
+    ) -> (TeamSession, Arc<aionui_db::SqliteTeamRepository>) {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let repo = Arc::new(aionui_db::SqliteTeamRepository::new(db.pool().clone()));
+        let user = "system_default_user";
+        let now = now_ms();
+        repo.create_team(&aionui_db::models::TeamRow {
+            id: team.id.clone(),
+            name: team.name.clone(),
+            user_id: user.into(),
+            workspace: team.workspace.clone(),
+            workspace_mode: "shared".into(),
+            agents: serde_json::to_string(&team.agents).unwrap(),
+            lead_agent_id: team.lead_agent_id.clone(),
+            session_mode: None,
+            agents_version: "1.0.1".into(),
+            created_at: now,
+            updated_at: now,
+            project_id: None,
+            folder_id: None,
+            efficiency_settings: None,
+        })
+        .await
+        .unwrap();
+        for &(slot, account) in limits {
+            let agent = team.agents.iter().find(|a| a.slot_id == slot).unwrap();
+            repo.record_capacity_window(
+                user,
+                &team.id,
+                TeamCapacityWindow {
+                    slot,
+                    backend: &agent.backend,
+                    model: &agent.model,
+                    until: now + 3_600_000,
+                    claude_account: account,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let session = TeamSession::start(
+            team,
+            repo.clone(),
+            Arc::new(NullBroadcaster),
+            backend_path(),
+            empty_task_manager(),
+            noop_turn_port(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            user.into(),
+            Weak::new(),
+        )
+        .await
+        .unwrap();
+        (session, repo)
+    }
+
+    #[tokio::test]
+    async fn verification_preserves_dependencies_and_bounds_repairs() {
+        let (session, _) = quota_fixture(make_team(), &[]).await;
+        let board = session.task_board();
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().to_str().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.path().join("source.txt"), "one").unwrap();
+        let tasks = board
+            .create_plan(
+                "t1",
+                serde_json::from_value(serde_json::json!({
+                    "subject":"Integration","workstreams":[{"subject":"Source"}]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = &tasks[0].id;
+        let claim = || board.claim_pending_task("t1", id, "worker-1");
+        let start = || board.begin_verification("t1", id, "worker-1", ws);
+        let check = crate::check_runner::RunCheckCompletion {
+            check_id: "check".into(),
+            slot_id: "worker-1".into(),
+            label: None,
+            command: "test".into(),
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 30,
+            log_path: "test.log".into(),
+            output_tail: "OK".into(),
+            total_lines: 1,
+            build_failed: false,
+        };
+        claim().await.unwrap().unwrap();
+        assert!(board.begin_verification("t1", id, "worker-2", ws).await.is_err());
+        let first = Arc::new(start().await.unwrap());
+        std::fs::write(root.path().join("source.txt"), "two").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&first.cwd()).join("source.txt")).unwrap(),
+            "one"
+        );
+        let repair = board.finish_verification(first.clone(), &check).await.unwrap().unwrap();
+        assert_eq!(repair.verification(), Some("repair"));
+        assert_eq!(repair.status, TaskStatus::Pending);
+        assert!(repair.owner.is_none());
+        claim().await.unwrap().unwrap();
+        let second = Arc::new(start().await.unwrap());
+        assert!(board.finish_verification(first, &check).await.unwrap().is_none());
+        board.recover_verifications("t1").await.unwrap();
+        assert!(board.finish_verification(second, &check).await.unwrap().is_none());
+        let rows = board.list_tasks("t1").await.unwrap();
+        let reviews: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == Some(aionui_api_types::TeamTaskKind::Review))
+            .collect();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].metadata.as_ref().unwrap()["author_slot_id"], "worker-1");
+        assert_eq!(
+            rows.iter().find(|r| r.id == *id).unwrap().verification(),
+            Some("escalated")
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.id == tasks[1].id).unwrap().blocked_by,
+            vec![id.clone()]
+        );
+        claim().await.unwrap().unwrap();
+        let third = Arc::new(start().await.unwrap());
+        let done = board.finish_verification(third, &check).await.unwrap().unwrap();
+        assert_eq!(done.verification(), Some("verified"));
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert!(
+            board
+                .list_tasks("t1")
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.blocked_by.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn live_progress_groups_events_and_protects_manual_work_and_running_checks() {
+        let (session, repo) = quota_fixture(make_team(), &[]).await;
+        let task = session
+            .scheduler()
+            .create_task("manual", None, Some("worker-1"), &[])
+            .await
+            .unwrap();
+        let now = now_ms();
+        let mut seen = std::collections::HashSet::new();
+        let tasks = session.scheduler().list_tasks().await.unwrap();
+        let state = session.live_state(&tasks).await;
+        assert_eq!(state["worker-1"]["assigned"][0], task.id);
+        assert!(session.lead_briefing(&tasks, true).await.contains("worker-1"));
+        assert!(!session.lead_briefing(&tasks, false).await.contains("worker-1"));
+        session.orchestration.register_check(
+            "test".into(),
+            "worker-1",
+            Some(task.id.clone()),
+            ".\\gradlew.bat runGameTest",
+            true,
+        );
+        let queued = session.live_state(&tasks).await;
+        assert_eq!(queued["worker-1"]["checks"][0]["state"], "resource");
+        session.orchestration.start_check("test");
+        let testing = session.live_state(&tasks).await;
+        assert_eq!(testing["worker-1"]["checks"][0]["state"], "testing");
+        assert_eq!(testing["worker-1"]["checks"][0]["task_id"], task.id);
+        session
+            .orchestration
+            .register_check("build".into(), "worker-1", None, "cargo build", false);
+        assert_eq!(
+            session.live_state(&tasks).await["worker-1"]["checks"][1]["state"],
+            "checking"
+        );
+        assert_eq!(session.live_state(&tasks).await["worker-1"]["phase"], "checking");
+        session.inspect_assignments(&mut seen, now + 350_000).await.unwrap();
+        assert!(seen.is_empty());
+        session.orchestration.checks.clear();
+        session.inspect_assignments(&mut seen, now + 40_000).await.unwrap();
+        assert!(seen.iter().any(|s| s.starts_with("wake/")));
+        for _ in 0..2 {
+            session.inspect_assignments(&mut seen, now + 125_000).await.unwrap();
+        }
+        assert_eq!(repo.list_messages_by_team("t1", 10).await.unwrap().len(), 1);
+        assert_eq!(
+            session.scheduler().list_tasks().await.unwrap()[0].owner.as_deref(),
+            Some("worker-1")
+        );
+        session.orchestration.note("one".into(), "first".into());
+        session.orchestration.note("two".into(), "second".into());
+        session.flush_progress().await;
+        session.flush_progress().await;
+        let rows = repo.list_messages_by_team("t1", 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.content.contains("first") && r.content.contains("second"))
+        );
+        assert!(!session.orchestration.repeated("inbox", "a", "same"));
+        assert!(session.orchestration.repeated("inbox", "a", "same"));
+        assert!(!session.orchestration.repeated("inbox", "b", "same"));
+        assert!(!session.orchestration.repeated("inbox", "b", "changed"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn only_unstarted_automatic_receipts_can_be_redistributed() {
+        for started in [false, true] {
+            let mut team = make_team();
+            team.efficiency_settings.auto_dispatch = true;
+            let (session, repo) = quota_fixture(team, &[]).await;
+            let task = session.scheduler().create_task("test", None, None, &[]).await.unwrap();
+            let now = now_ms();
+            let receipt = aionui_db::models::MailboxMessageRow {
+                id: "receipt".into(),
+                team_id: "t1".into(),
+                to_agent_id: "worker-1".into(),
+                from_agent_id: "system".into(),
+                msg_type: "message".into(),
+                content: "assignment".into(),
+                summary: Some(format!("task-assignment/{}", task.id)),
+                read: false,
+                files: None,
+                created_at: now,
+            };
+            assert!(
+                repo.claim_with_receipt("system_default_user", &task.id, &receipt)
+                    .await
+                    .unwrap()
+            );
+            if started {
+                repo.record_assignment_start("system_default_user", "t1", "receipt", now)
+                    .await
+                    .unwrap();
+            }
+            session.task_board.reload_and_broadcast("t1", &task.id).await.unwrap();
+            session
+                .work_coordinator
+                .set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+            session
+                .inspect_assignments(&mut Default::default(), now + 150_000)
+                .await
+                .unwrap();
+            let row = repo
+                .find_task_by_id("system_default_user", "t1", &task.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.owner.is_some(), started);
+            assert_eq!(session.orchestration.defer_until.contains_key("worker-1"), !started);
+            session.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_claude_lead_claims_original_message_once_after_restored_limit() {
+        use crate::claude_quota::Account;
+        let mut team = make_team();
+        team.agents[0].backend = "claude".into();
+        let lead = team.agents[0].clone();
+        let user = "system_default_user";
+        let (session, repo) = quota_fixture(team, &[(&lead.slot_id, Some(2))]).await;
+        let ack = session.send_message("continue", None).await.unwrap();
+        let coord = session.work_coordinator();
+        coord.set_runtime_constraint(&lead.slot_id, RuntimeConstraint::Ready);
+        for status in [
+            None,
+            Some(Account {
+                number: 2,
+                usage_verified: true,
+                exhausted: false,
+            }),
+            Some(Account {
+                number: 1,
+                usage_verified: true,
+                exhausted: true,
+            }),
+        ] {
+            session
+                .recheck_claude_quota(QuotaScope::Team, std::future::ready(status))
+                .await;
+            assert!(matches!(coord.next(&lead.slot_id), ReconcileDecision::Quiescent));
+            assert_eq!(repo.active_capacity_windows(user, "t1").await.unwrap().len(), 1);
+        }
+        let switched = std::future::ready(Some(Account {
+            number: 1,
+            usage_verified: true,
+            exhausted: false,
+        }));
+        session.recheck_claude_quota(QuotaScope::Team, switched).await;
+        session
+            .recheck_claude_quota(QuotaScope::Team, async { panic!("already released") })
+            .await;
+        assert!(repo.active_capacity_windows(user, "t1").await.unwrap().is_empty());
+        let ReconcileDecision::Claim(batch) = coord.next(&lead.slot_id) else {
+            panic!("the waiting user message should be claimable");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![ack.message_id]);
+        assert_eq!(coord.complete_batch(&batch), CommitResult::Committed);
+        assert!(matches!(coord.next(&lead.slot_id), ReconcileDecision::Quiescent));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn worker_recheck_is_scoped_and_preserves_active_limits_and_pending_messages() {
+        use crate::claude_quota::Account;
+        let mut team = make_team();
+        for a in &mut team.agents {
+            a.backend = "claude".into();
+        }
+        for (slot, provider) in [("current", "claude"), ("unknown", "claude"), ("other", "codex")] {
+            let mut worker = team.agents[1].clone();
+            worker.slot_id = slot.into();
+            worker.name = slot.into();
+            worker.backend = provider.into();
+            worker.conversation_id = format!("conv-{slot}");
+            team.agents.push(worker);
+        }
+        let (session, repo) = quota_fixture(
+            team,
+            &[
+                ("lead-1", Some(2)),
+                ("worker-1", Some(2)),
+                ("current", Some(1)),
+                ("unknown", None),
+                ("other", None),
+            ],
+        )
+        .await;
+        let ack = session.send_message_to_agent("worker-1", "resume", None).await.unwrap();
+        let coord = session.work_coordinator();
+        coord.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+        let active = Account {
+            number: 1,
+            usage_verified: true,
+            exhausted: false,
+        };
+        for status in [
+            None,
+            Some(Account {
+                exhausted: true,
+                ..active
+            }),
+            Some(Account {
+                usage_verified: false,
+                ..active
+            }),
+        ] {
+            let report = session
+                .recheck_claude_quota(QuotaScope::Workers, std::future::ready(status))
+                .await;
+            assert!(report.cleared.is_empty());
+            assert!(matches!(coord.next("worker-1"), ReconcileDecision::Quiescent));
+        }
+        let report = session
+            .recheck_claude_quota(QuotaScope::Workers, std::future::ready(Some(active)))
+            .await;
+        assert_eq!(report.cleared, ["worker-1"]);
+        assert_eq!(
+            report.retained.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["current", "unknown"]
+        );
+        let windows = repo.active_capacity_windows("system_default_user", "t1").await.unwrap();
+        assert_eq!(windows.len(), 4);
+        assert!(windows.iter().all(|(id, ..)| id != "worker-1"));
+        let ReconcileDecision::Claim(batch) = coord.next("worker-1") else {
+            panic!("waiting worker message was lost")
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![ack.message_id]);
+        assert_eq!(coord.complete_batch(&batch), CommitResult::Committed);
+        assert!(matches!(coord.next("worker-1"), ReconcileDecision::Quiescent));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn team_recheck_with_non_claude_lead_skips_busy_worker_then_resumes_once() {
+        use crate::claude_quota::Account;
+        let mut team = make_team();
+        team.agents[0].backend = "antigravity".into();
+        team.agents[1].backend = "claude".into();
+        let (session, repo) = quota_fixture(team, &[("worker-1", Some(2))]).await;
+        let active = Some(Account {
+            number: 1,
+            usage_verified: true,
+            exhausted: false,
+        });
+        let coord = session.work_coordinator();
+        let until = coord.slot_snapshot("worker-1").unwrap().quota_retry_at_ms.unwrap();
+        coord.clear_quota_before("worker-1", until);
+        session
+            .send_message_to_agent("worker-1", "already running", None)
+            .await
+            .unwrap();
+        coord.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+        let ReconcileDecision::Claim(batch) = coord.next("worker-1") else {
+            panic!("expected active worker")
+        };
+        coord.restore_quota("worker-1", TeamRunTargetRole::Teammate, until);
+        let busy = session
+            .recheck_claude_quota(QuotaScope::Team, std::future::ready(active))
+            .await;
+        assert_eq!(busy.retained["worker-1"], "active turn");
+        assert_eq!(coord.complete_batch(&batch), CommitResult::Committed);
+        let (first, second) = tokio::join!(
+            session.recheck_claude_quota(QuotaScope::Team, std::future::ready(active)),
+            session.recheck_claude_quota(QuotaScope::Workers, std::future::ready(active))
+        );
+        assert_eq!(first.cleared.len() + second.cleared.len(), 1);
+        assert!(
+            repo.active_capacity_windows("system_default_user", "t1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         session.stop();
     }
 

@@ -865,6 +865,14 @@ impl Default for TeamEfficiencySettings {
 impl TeamEfficiencySettings {
     /// Returns a clamped copy safe for runtime timers and limits.
     pub fn normalized(mut self) -> Self {
+        if self
+            .fallback_lead_backend
+            .as_deref()
+            .is_some_and(|b| b.trim().eq_ignore_ascii_case("gemini"))
+        {
+            self.fallback_lead_backend = None;
+            self.fallback_lead_model = None;
+        }
         self.background_batch_window_ms = self.background_batch_window_ms.min(MAX_BACKGROUND_BATCH_WINDOW_MS);
         self.delivery_retry_backoff_ms = self.delivery_retry_backoff_ms.min(MAX_DELIVERY_RETRY_BACKOFF_MS);
         self.context_budget_percent = self.context_budget_percent.clamp(10, 95);
@@ -1121,6 +1129,9 @@ pub struct TeamSchedulingMetrics {
 /// Response for `GET /api/teams/{id}/usage`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamUsageSummaryResponse {
+    /// Latest per-slot progress for a running team. No command arguments or output.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub live_workers: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduling: Option<TeamSchedulingMetrics>,
     pub team_id: String,
@@ -1285,6 +1296,9 @@ pub struct TeamMailboxMessageResponse {
 /// needed by the v1 activity view).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamTaskResponse {
+    /// Public lifecycle only, never expose internal check tokens or arbitrary metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
     /// Unresolved dependencies, including dependencies outside the requested page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unresolved_dependencies: Option<std::collections::BTreeMap<String, String>>,
@@ -2537,6 +2551,7 @@ mod tests {
     #[test]
     fn team_task_response_field_names_and_roundtrip_no_metadata() {
         let resp = TeamTaskResponse {
+            verification: None,
             unresolved_dependencies: None,
             id: "tk1".into(),
             team_id: "t1".into(),
@@ -2588,6 +2603,7 @@ mod tests {
         let payload = TeamTaskChangedPayload {
             team_id: "t1".into(),
             task: TeamTaskResponse {
+                verification: None,
                 unresolved_dependencies: None,
                 id: "tk1".into(),
                 team_id: "t1".into(),

@@ -4,6 +4,7 @@
 pub mod activity_mapping;
 pub mod capability;
 pub mod check_runner;
+mod claude_quota;
 pub mod crash_detection;
 pub mod dispatcher;
 pub mod error;

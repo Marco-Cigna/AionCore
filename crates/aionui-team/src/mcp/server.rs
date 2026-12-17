@@ -522,7 +522,12 @@ pub(crate) async fn dispatch_tool(
 ) -> Result<String, ToolCallError> {
     super::tools::authorize_tool(caller_role, tool_name).map_err(ToolCallError::from_message)?;
 
-    match tool_name {
+    let lead_session = if caller_role == TeammateRole::Lead {
+        service.upgrade().and_then(|s| s.published_session(team_id).ok())
+    } else {
+        None
+    };
+    let mut response = match tool_name {
         "team_read_messages" => exec_read_messages(arguments, service, team_id, caller_slot_id).await,
         "team_send_message" => exec_send_message(arguments, scheduler, service, team_id, caller_slot_id).await,
         "team_interrupt_agent" => {
@@ -532,7 +537,22 @@ pub(crate) async fn dispatch_tool(
         "team_task_create" => exec_task_create(arguments, scheduler, service, team_id, caller_slot_id).await,
         "team_task_update" => exec_task_update(arguments, scheduler, service, team_id, caller_slot_id).await,
         "team_task_list" => exec_task_list(arguments, scheduler).await,
-        "team_members" => exec_members(scheduler).await,
+        "team_members" => exec_members(scheduler, lead_session.as_deref()).await,
+        "team_clear_worker_cooldowns" => {
+            if !arguments.as_object().is_some_and(|args| args.is_empty()) {
+                return Err(ToolCallError::from_message(
+                    "team_clear_worker_cooldowns does not accept arguments",
+                ));
+            }
+            let service = service
+                .upgrade()
+                .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+            let report = service
+                .clear_worker_cooldowns(team_id, caller_slot_id)
+                .await
+                .map_err(|error| ToolCallError::from_message(error.to_string()))?;
+            serde_json::to_string(&report).map_err(|error| ToolCallError::from_message(error.to_string()))
+        }
         "team_rename_agent" => exec_rename_agent(arguments, scheduler, service, team_id).await,
         "team_clear_agent_context" => exec_clear_agent_context(arguments, scheduler, service, team_id).await,
         "team_shutdown_agent" => {
@@ -542,7 +562,46 @@ pub(crate) async fn dispatch_tool(
         "team_describe_assistant" => exec_describe_assistant(arguments, service, team_id).await,
         "team_run_check" => exec_run_check(arguments, service, team_id, caller_slot_id).await,
         _ => Err(ToolCallError::from_message(format!("Unknown tool: {tool_name}"))),
+    }?;
+    if let Some(session) = lead_session
+        && let Some(slot) = session.work_coordinator().slot_snapshot(caller_slot_id)
+        && let Some(batch) = slot.active_batch
+    {
+        let pending = slot.queued_foreground_count > 0;
+        if tool_name == "team_read_messages"
+            && arguments.get("since_message_id").is_none()
+            && let Ok(mut page) = serde_json::from_str::<Value>(&response)
+        {
+            if session.efficiency_settings().wake_diff_enabled
+                && page["has_more"] == false
+                && page["messages"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(|r| r["content_truncated"] == false))
+                && session.orchestration.repeated("inbox", &batch.batch_id, &response)
+            {
+                page["messages"] = json!([]);
+                page["returned_count"] = json!(0);
+                page["unchanged"] = json!(true);
+                page["note"] = json!(
+                    "Same inbox as your last read this turn. End the turn when waiting. Updates arrive automatically."
+                );
+            }
+            response = json_text(&page)?;
+        }
+        // Preserve array and cursor contracts. Signal queued interventions on
+        // object responses without claiming or acknowledging the user message.
+        if pending
+            && let Ok(mut value) = serde_json::from_str::<Value>(&response)
+            && let Some(map) = value.as_object_mut()
+        {
+            map.insert(
+                "user_waiting".into(),
+                json!("A user request is queued. Read new messages now or end this turn promptly."),
+            );
+            response = json_text(&value)?;
+        }
     }
+    Ok(response)
 }
 
 async fn exec_list_assistants(
@@ -955,6 +1014,9 @@ fn task_json(task: &TeamTask) -> Value {
         "blocked_by": task.blocked_by,
         "requires_review": task.requires_review,
     });
+    if let Some(state) = task.verification() {
+        obj["verification"] = json!(state);
+    }
     if let Some(kind) = task.kind {
         obj["kind"] = json!(kind);
     }
@@ -1136,7 +1198,7 @@ fn should_wake_task_owner(task: &TeamTask, from_slot_id: &str, owner_role: Optio
 /// Best-effort: skips when there is no eligible teammate owner, and logs (never
 /// propagates) failures so it cannot fail the tool call whose task write has
 /// already committed.
-async fn maybe_notify_task_owner(
+pub(crate) async fn maybe_notify_task_owner(
     scheduler: &TeammateManager,
     service: &Weak<TeamSessionService>,
     team_id: &str,
@@ -1199,6 +1261,8 @@ async fn exec_run_check(
             team_id,
             caller_slot_id,
             input.command,
+            input.label,
+            input.verify_task_id,
             input.cwd,
             input.exclusive_resource,
             input.timeout_secs,
@@ -1218,6 +1282,24 @@ async fn exec_task_create(
 ) -> Result<String, ToolCallError> {
     let input: TaskCreateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+
+    if input.workstreams.is_some() {
+        if scheduler.find_lead_slot_id().await.as_deref() != Some(caller_slot_id) {
+            return Err(ToolCallError::from_message("Only the Lead can submit a feature plan"));
+        }
+        let tasks = scheduler
+            .task_board
+            .create_plan(team_id, input)
+            .await
+            .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+        scheduler.record_task_updated(caller_slot_id).await;
+        if let Some(svc) = service.upgrade() {
+            let _ = svc.try_auto_dispatch_team(team_id).await;
+        }
+        return json_text(
+            &json!({"status":"ok","task":tasks.last().map(task_json),"workstreams":tasks.iter().take(tasks.len()-1).map(task_json).collect::<Vec<_>>()}),
+        );
+    }
 
     let options = crate::task_board::TaskCreateOptions {
         kind: input.kind,
@@ -1269,6 +1351,27 @@ async fn exec_task_update(
     let input: TaskUpdateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
 
+    if let Some(task) = scheduler
+        .lookup_task(&input.task_id)
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?
+        && task.verification().is_some()
+    {
+        let lead = scheduler.find_lead_slot_id().await.as_deref() == Some(caller_slot_id);
+        if task.verification() == Some("verifying") && !(lead && input.status.as_deref() == Some("deleted")) {
+            return Err(ToolCallError::from_message(
+                "Snapshot verification is in progress. Wait for the result.",
+            ));
+        }
+        if matches!(task.verification(), Some("repair" | "escalated"))
+            && !lead
+            && input.status.as_deref() == Some("completed")
+        {
+            return Err(ToolCallError::from_message(
+                "Re-run verification with verify_task_id before completing a repair, or request Lead review.",
+            ));
+        }
+    }
     let reassigned = input.owner.is_some();
     let completed = input.status.as_deref() == Some("completed");
 
@@ -1364,7 +1467,16 @@ async fn exec_task_update(
     }
 
     // Trigger DAG auto-dispatch for any newly ready/unassigned tasks (including review).
-    if completed && let Some(svc) = service.upgrade() {
+    if let Some(svc) = service.upgrade() {
+        if completed
+            && let Ok(session) = svc.published_session(team_id)
+            && scheduler.find_lead_slot_id().await.as_deref() != Some(caller_slot_id)
+        {
+            session.orchestration.note(
+                format!("task/{}", task.id),
+                format!("{caller_slot_id} completed task {}", task.id),
+            );
+        }
         let _ = svc.try_auto_dispatch_team(team_id).await;
     }
 
@@ -1415,13 +1527,28 @@ async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<Str
     serde_json::to_string_pretty(&output).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
 }
 
-async fn exec_members(scheduler: &TeammateManager) -> Result<String, ToolCallError> {
+async fn exec_members(
+    scheduler: &TeammateManager,
+    session: Option<&crate::session::TeamSession>,
+) -> Result<String, ToolCallError> {
     let mut agents = scheduler.list_agents().await;
     agents.sort_by_key(|agent| match agent.role {
         TeammateRole::Lead => 0,
         TeammateRole::Teammate => 1,
     });
-    let output: Vec<Value> = agents.iter().map(agent_json).collect();
+    let mut output: Vec<Value> = agents.iter().map(agent_json).collect();
+    if let Some(session) = session {
+        let tasks = scheduler
+            .list_tasks()
+            .await
+            .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+        let mut states = session.live_state(&tasks).await;
+        for (item, agent) in output.iter_mut().zip(&agents) {
+            if let Some(state) = states.remove(&agent.slot_id) {
+                item["live"] = state;
+            }
+        }
+    }
     serde_json::to_string_pretty(&output).map_err(|e| ToolCallError::from_message(format!("Serialization error: {e}")))
 }
 

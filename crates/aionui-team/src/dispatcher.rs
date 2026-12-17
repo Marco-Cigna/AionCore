@@ -253,7 +253,10 @@ pub(crate) fn select_ready_dispatch_assignments_with_suspended_slots(
     // A suspended owner cannot execute a task but still holds its resource and path reservations.
     let occupied_slots = active_in_progress
         .iter()
-        .filter(|task| task.owner.as_ref().is_none_or(|owner| !suspended_slots.contains(owner)))
+        .filter(|task| {
+            task.verification() != Some("verifying")
+                && task.owner.as_ref().is_none_or(|owner| !suspended_slots.contains(owner))
+        })
         .count();
     if occupied_slots >= max_workers {
         return Vec::new();
@@ -284,7 +287,16 @@ pub(crate) fn select_ready_dispatch_assignments_with_suspended_slots(
         .iter()
         .filter(|a| a.role == TeammateRole::Teammate && !busy_slots.contains(&a.slot_id))
         .collect();
-    free_workers.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
+    // Rotate otherwise equivalent workers by most recent completion. Role
+    // preferences, author exclusions and resource reservations still take precedence.
+    let mut recent = HashMap::<&str, i64>::new();
+    for task in tasks.iter().filter(|t| t.status == TaskStatus::Completed) {
+        if let Some(owner) = task.owner.as_deref() {
+            let last = recent.entry(owner).or_default();
+            *last = (*last).max(task.updated_at);
+        }
+    }
+    free_workers.sort_by_key(|a| (recent.get(a.slot_id.as_str()).copied().unwrap_or_default(), &a.slot_id));
 
     let mut assignments = Vec::new();
     let mut chosen_owned_paths: Vec<Vec<String>> = active_in_progress
@@ -292,21 +304,65 @@ pub(crate) fn select_ready_dispatch_assignments_with_suspended_slots(
         .filter_map(|t| t.contract.as_ref().map(|c| c.owned_paths.clone()))
         .collect();
 
-    // Give blockers a bounded head start. Age eventually wins even under a
-    // steady stream of new dependencies.
-    let mut dependents = HashMap::<&str, i64>::new();
+    // Reverse topological traversal estimates the longest remaining path in
+    // minutes (mechanical=0.5, standard=1, complex=2). Bound the boost so
+    // ordinary work ages past new critical paths. Cycles remain ineligible.
+    let mut remaining = HashMap::<&str, usize>::new();
+    let mut cost = HashMap::<&str, i64>::new();
+    let mut pending = Vec::new();
     for task in tasks.iter().filter(|task| task.status == TaskStatus::Pending) {
-        for dependency in &task.blocked_by {
-            *dependents.entry(dependency).or_default() += 1;
+        if task.verification() == Some("escalated") {
+            continue;
+        }
+        for dep in &task.blocked_by {
+            *remaining.entry(dep).or_default() += 1;
+        }
+        if task.owner.as_deref().is_none_or(str::is_empty) {
+            pending.push(task);
         }
     }
-    let mut pending: Vec<_> = tasks
+    let mut leaves = tasks
         .iter()
-        .filter(|task| task.status == TaskStatus::Pending && task.owner.as_deref().is_none_or(str::is_empty))
-        .collect();
+        .filter(|task| {
+            task.status == TaskStatus::Pending
+                && task.verification() != Some("escalated")
+                && !remaining.contains_key(task.id.as_str())
+        })
+        .collect::<Vec<_>>();
+    let by_id = tasks
+        .iter()
+        .map(|task| (task.id.as_str(), task))
+        .collect::<HashMap<_, _>>();
+    while let Some(leaf) = leaves.pop() {
+        let weight = match leaf.task_class.unwrap_or_default() {
+            TeamTaskClass::Mechanical => 30_000,
+            TeamTaskClass::Standard => 60_000,
+            TeamTaskClass::Complex => 120_000,
+        };
+        let downstream = cost.get(leaf.id.as_str()).copied().unwrap_or_default() + weight;
+        for dep in &leaf.blocked_by {
+            let path = cost.entry(dep).or_default();
+            *path = (*path).max(downstream);
+            if let Some(count) = remaining.get_mut(dep.as_str()) {
+                *count -= 1;
+                if *count == 0
+                    && let Some(parent) = by_id.get(dep.as_str())
+                    && parent.status == TaskStatus::Pending
+                    && parent.verification() != Some("escalated")
+                {
+                    leaves.push(*parent);
+                }
+            }
+        }
+    }
     pending.sort_by_key(|task| {
-        let count = dependents.get(task.id.as_str()).copied().unwrap_or_default().min(5);
-        task.created_at.saturating_sub(count * 60_000)
+        let boost = cost.get(task.id.as_str()).copied().unwrap_or_default()
+            + if task.verification() == Some("repair") {
+                60_000
+            } else {
+                0
+            };
+        task.created_at.saturating_sub(boost.min(300_000))
     });
     for task in pending {
         if occupied_slots + assignments.len() >= max_workers {
@@ -434,6 +490,60 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn equivalent_workers_rotate_after_a_completion() {
+        let agents = vec![
+            worker("a", "First", TeammateStatus::Idle),
+            worker("b", "Second", TeammateStatus::Idle),
+        ];
+        let settings = TeamEfficiencySettings {
+            auto_dispatch: true,
+            max_workers: 1,
+            ..Default::default()
+        };
+        let mut done = task("done", TaskStatus::Completed);
+        done.owner = Some("a".into());
+        let mut next = task("next", TaskStatus::Pending);
+        next.blocked_by.push(done.id.clone());
+        let planned = select_ready_dispatch_assignments(&[done, next], &agents, &settings, &HashSet::new());
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].target_slot_id, "b");
+    }
+
+    #[test]
+    fn longest_path_wins_and_detached_checks_keep_path_reservations() {
+        let agents = vec![worker("w", "Worker", TeammateStatus::Idle)];
+        let settings = TeamEfficiencySettings {
+            auto_dispatch: true,
+            max_workers: 1,
+            ..Default::default()
+        };
+        let mut check = task("verify", TaskStatus::InProgress);
+        check.metadata = Some(serde_json::json!({"verification":"verifying"}));
+        check.contract = Some(aionui_api_types::TeamTaskContract {
+            owned_paths: vec!["src/a".into()],
+            ..Default::default()
+        });
+        let mut collision = task("collision", TaskStatus::Pending);
+        collision.contract = check.contract.clone();
+        collision.created_at = -200_000;
+        let short = task("short", TaskStatus::Pending);
+        let root = task("root", TaskStatus::Pending);
+        let mut child = task("child", TaskStatus::Pending);
+        child.blocked_by = vec!["root".into()];
+        let mut last = task("last", TaskStatus::Pending);
+        last.blocked_by = vec!["child".into()];
+        let mut other = task("other", TaskStatus::Pending);
+        other.blocked_by = vec!["short".into()];
+        let chosen = select_ready_dispatch_assignments(
+            &[check, collision, short, root, child, last, other],
+            &agents,
+            &settings,
+            &HashSet::new(),
+        );
+        assert_eq!(chosen[0].task_id, "root");
     }
 
     #[test]

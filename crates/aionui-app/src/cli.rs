@@ -214,6 +214,7 @@ pub(crate) enum TeamCommand {
     SpawnAgent,
     RenameAgent,
     ClearAgentContext,
+    ClearWorkerCooldowns,
     ShutdownAgent,
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),

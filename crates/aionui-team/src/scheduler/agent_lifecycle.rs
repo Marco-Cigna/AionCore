@@ -88,19 +88,18 @@ impl TeammateManager {
         Ok(())
     }
 
-    pub async fn update_agent_backend_and_model(
-        &self,
-        slot_id: &str,
-        backend: &str,
-        model: &str,
-    ) -> Result<(), TeamError> {
+    pub async fn update_agent_runtime(&self, agent: &TeamAgent) -> Result<(), TeamError> {
+        let slot_id = agent.slot_id.as_str();
         let mut slots = self.slots.lock().await;
         let slot = slots
             .get_mut(slot_id)
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
-        slot.agent.backend = backend.to_owned();
-        slot.agent.model = model.to_owned();
-        debug!(team_id = %self.team_id, slot_id, backend, model, "agent backend and model updated");
+        slot.agent.backend.clone_from(&agent.backend);
+        slot.agent.model.clone_from(&agent.model);
+        slot.agent.assistant_id.clone_from(&agent.assistant_id);
+        slot.agent.conversation_type.clone_from(&agent.conversation_type);
+        slot.agent.cli_path.clone_from(&agent.cli_path);
+        debug!(team_id = %self.team_id, slot_id, backend=%agent.backend, model=%agent.model, "agent runtime updated");
         Ok(())
     }
 }

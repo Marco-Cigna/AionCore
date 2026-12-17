@@ -68,6 +68,8 @@ const _: () = assert!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownReason {
     Sigint,
+    #[cfg(windows)]
+    DesktopRequest,
     #[cfg(unix)]
     Sigterm,
     ParentExit,
@@ -387,6 +389,8 @@ pub(crate) async fn run_server(
                 Ok(reason) => {
                     match reason {
                         ShutdownReason::Sigint => info!("Received SIGINT, shutting down..."),
+                        #[cfg(windows)]
+                        ShutdownReason::DesktopRequest => info!("Desktop requested graceful shutdown"),
                         #[cfg(unix)]
                         ShutdownReason::Sigterm => info!("Received SIGTERM, shutting down..."),
                         ShutdownReason::ParentExit => info!("Detected desktop parent exit, shutting down..."),
@@ -570,6 +574,36 @@ where
 
 type ShutdownFuture = Pin<Box<dyn Future<Output = Result<ShutdownReason, BootstrapError>> + Send>>;
 
+// Windows taskkill without /F cannot reliably signal a headless server.
+// Only the desktop parent owns this pipe. EOF from an older launcher must
+// never request shutdown, and a stalled read must not hold up Tokio teardown.
+#[cfg(windows)]
+fn desktop_shutdown_requested(mut pipe: impl std::io::Read) -> bool {
+    const REQUEST: &[u8] = b"AIONCORE_SHUTDOWN\n";
+    let mut buf = [0; REQUEST.len()];
+    pipe.read_exact(&mut buf).is_ok() && buf == REQUEST
+}
+
+#[cfg(windows)]
+async fn desktop_shutdown(enabled: bool) -> Result<ShutdownReason, BootstrapError> {
+    if enabled {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let reader = std::thread::Builder::new()
+            .name("desktop-control".into())
+            .spawn(move || {
+                if desktop_shutdown_requested(std::io::stdin().lock()) {
+                    let _ = tx.send(());
+                }
+            });
+        if reader.is_err() {
+            warn!("Desktop shutdown pipe unavailable, retaining parent exit monitor");
+        } else if rx.await.is_ok() {
+            return Ok(ShutdownReason::DesktopRequest);
+        }
+    }
+    std::future::pending().await
+}
+
 async fn shutdown_signal(parent_exit: Option<ParentExitSignal>) -> Result<ShutdownReason, BootstrapError> {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.map_err(|error| {
@@ -598,7 +632,12 @@ async fn shutdown_signal(parent_exit: Option<ParentExitSignal>) -> Result<Shutdo
         Ok::<ShutdownReason, BootstrapError>(ShutdownReason::Sigterm)
     };
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let terminate = desktop_shutdown(
+        parent_exit.is_some() && std::env::var("AIONCORE_DESKTOP_CONTROL").as_deref() == Ok("stdin-v1"),
+    );
+
+    #[cfg(not(any(unix, windows)))]
     let terminate = std::future::pending::<Result<ShutdownReason, BootstrapError>>();
 
     let parent_exit: ShutdownFuture = match parent_exit {
@@ -623,6 +662,15 @@ mod tests {
     use aionui_app::AppConfig;
 
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn desktop_shutdown_requires_explicit_request() {
+        assert!(desktop_shutdown_requested(&b"AIONCORE_SHUTDOWN\n"[..]));
+        assert!(!desktop_shutdown_requested(&b""[..]));
+        assert!(!desktop_shutdown_requested(&b"AIONCORE_SHUTDOWN"[..]));
+        assert!(!desktop_shutdown_requested(&b"not a stop command\n"[..]));
+    }
 
     #[test]
     fn listening_event_line_is_machine_readable() {

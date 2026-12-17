@@ -1,6 +1,31 @@
 use crate::error::DbError;
 use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
 
+/// Switch the runtime binding without replacing the conversation or its history.
+pub struct LeadRuntimeSwitch<'a> {
+    pub slot: &'a str,
+    pub conversation: &'a str,
+    pub previous_type: &'a str,
+    pub previous_backend: &'a str,
+    pub agent_type: &'a str,
+    pub backend: &'a str,
+    pub model: &'a str,
+    pub mode: &'a str,
+    pub agent_id: &'a str,
+    pub agent_source: &'a str,
+    pub assistant_id: Option<&'a str>,
+    pub agents_json: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct TeamCapacityWindow<'a> {
+    pub slot: &'a str,
+    pub backend: &'a str,
+    pub model: &'a str,
+    pub until: i64,
+    pub claude_account: Option<u32>,
+}
+
 /// Sort/paging direction for the activity feed cursor queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageDirection {
@@ -87,6 +112,17 @@ pub trait ITeamRepository: Send + Sync {
     /// Returns `DbError::NotFound` if absent.
     async fn update_team(&self, user_id: &str, team_id: &str, params: &UpdateTeamParams) -> Result<(), DbError>;
 
+    async fn switch_lead_runtime(
+        &self,
+        _user: &str,
+        _team: &str,
+        _change: LeadRuntimeSwitch<'_>,
+    ) -> Result<(), DbError> {
+        Err(DbError::Conflict(
+            "This repository cannot switch Lead runtime types".into(),
+        ))
+    }
+
     /// Deletes a team by id. Returns `DbError::NotFound` if absent.
     async fn delete_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError>;
 
@@ -165,6 +201,19 @@ pub trait ITeamRepository: Send + Sync {
 
     /// Creates a new task.
     async fn create_task(&self, user_id: &str, row: &TeamTaskRow) -> Result<(), DbError>;
+    /// Publish a fully linked graph in one transaction, before it can be dispatched.
+    async fn create_plan(&self, _user: &str, _rows: &[TeamTaskRow]) -> Result<(), DbError> {
+        Err(DbError::NotFound("atomic plans unavailable".into()))
+    }
+    /// Compare-and-swap the verification state. A late completion cannot overwrite reassignment.
+    async fn transition_check(
+        &self,
+        _user: &str,
+        _before: &TeamTaskRow,
+        _after: &TeamTaskRow,
+    ) -> Result<bool, DbError> {
+        Ok(false)
+    }
 
     /// Finds a task by exact id within a team.
     async fn find_task_by_id(
@@ -300,6 +349,10 @@ pub trait ITeamRepository: Send + Sync {
     async fn record_assignment_start(&self, _user: &str, _team: &str, _receipt: &str, _at: i64) -> Result<(), DbError> {
         Ok(())
     }
+    /// Slot, latest conversation activity time, message kind and delivery status.
+    async fn member_progress(&self, _user: &str, _team: &str) -> Result<Vec<(String, i64, String, String)>, DbError> {
+        Ok(vec![])
+    }
     async fn stalled_receipts(
         &self,
         _user: &str,
@@ -312,12 +365,26 @@ pub trait ITeamRepository: Send + Sync {
         &self,
         _user: &str,
         _team: &str,
-        _slot: &str,
-        _backend: &str,
-        _model: &str,
-        _until: i64,
+        _window: TeamCapacityWindow<'_>,
     ) -> Result<(), DbError> {
         Ok(())
+    }
+    /// Preflight before restarting a worker. Release repeats this check atomically.
+    async fn can_release_switched_claude_window(
+        &self,
+        _user: &str,
+        _team: &str,
+        _window: TeamCapacityWindow<'_>,
+    ) -> Result<bool, DbError> {
+        Ok(false)
+    }
+    async fn release_switched_claude_window(
+        &self,
+        _user: &str,
+        _team: &str,
+        _window: TeamCapacityWindow<'_>,
+    ) -> Result<bool, DbError> {
+        Ok(false)
     }
     async fn active_capacity_windows(
         &self,

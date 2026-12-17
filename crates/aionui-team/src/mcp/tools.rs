@@ -83,6 +83,7 @@ pub struct SpawnAgentInput {
 
 #[derive(Debug, Deserialize)]
 pub struct TaskCreateInput {
+    pub(crate) workstreams: Option<Vec<crate::task_board::workflow::Workstream>>,
     pub subject: String,
     pub description: Option<String>,
     pub owner: Option<String>,
@@ -122,6 +123,8 @@ pub struct TaskUpdateInput {
 
 #[derive(Debug, Deserialize)]
 pub struct RunCheckInput {
+    pub label: Option<String>,
+    pub verify_task_id: Option<String>,
     pub command: String,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -196,7 +199,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 14);
+        assert_eq!(all_tool_descriptors().len(), 15);
     }
 
     #[test]
@@ -205,7 +208,7 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
     }
 
     #[test]

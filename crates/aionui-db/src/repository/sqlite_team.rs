@@ -6,6 +6,7 @@ use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
 use crate::repository::team::{
     ActivityCursor, ITeamRepository, PageDirection, TeamTurnUsageQuery, UpdateTaskParams, UpdateTeamParams,
 };
+use crate::{LeadRuntimeSwitch, TeamCapacityWindow};
 
 /// SQLite-backed implementation of [`ITeamRepository`].
 #[derive(Clone, Debug)]
@@ -16,6 +17,45 @@ pub struct SqliteTeamRepository {
 impl SqliteTeamRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+
+    async fn switched_window(
+        &self,
+        user: &str,
+        team: &str,
+        window: TeamCapacityWindow<'_>,
+        release: bool,
+    ) -> Result<bool, DbError> {
+        let Some(account) = window.claude_account.filter(|_| window.backend == "claude") else {
+            return Ok(false);
+        };
+        // A replacement runtime must be ready before we lift a cooldown. Recheck
+        // ownership, deadline and identity in the final write after the restart.
+        const FILTER: &str = "WHERE team_id=?2 AND slot_id=?3 AND backend='claude' AND model=?4 AND retry_at>?1
+             AND EXISTS (SELECT 1 FROM teams WHERE id=?2 AND user_id=?5)
+             AND (SELECT MAX(retry_at) FROM team_capacity_windows
+                  WHERE team_id=?2 AND slot_id=?3 AND backend='claude' AND model=?4)=?6
+             AND NOT EXISTS (SELECT 1 FROM team_capacity_windows
+                  WHERE team_id=?2 AND slot_id=?3 AND backend='claude' AND model=?4
+                  AND retry_at>?1 AND (claude_account IS NULL OR claude_account=?7))";
+        let sql = if release {
+            format!("UPDATE team_capacity_windows SET retry_at=?1 {FILTER}")
+        } else {
+            format!("SELECT 1 FROM team_capacity_windows {FILTER} LIMIT 1")
+        };
+        let query = sqlx::query(&sql)
+            .bind(now_ms())
+            .bind(team)
+            .bind(window.slot)
+            .bind(window.model)
+            .bind(user)
+            .bind(window.until)
+            .bind(account);
+        if release {
+            Ok(query.execute(&self.pool).await?.rows_affected() > 0)
+        } else {
+            Ok(query.fetch_optional(&self.pool).await?.is_some())
+        }
     }
 }
 
@@ -153,6 +193,86 @@ impl ITeamRepository for SqliteTeamRepository {
         if result.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("team {team_id}")));
         }
+        Ok(())
+    }
+
+    async fn switch_lead_runtime(&self, user: &str, team: &str, change: LeadRuntimeSwitch<'_>) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let now = now_ms();
+        // The selected slot must still be the same user's current Lead.
+        let roster = sqlx::query(
+            "UPDATE teams SET agents=?, updated_at=? WHERE user_id=? AND id=? AND lead_agent_id=?
+             AND EXISTS (SELECT 1 FROM json_each(teams.agents) a
+             WHERE json_extract(a.value,'$.slot_id')=teams.lead_agent_id
+             AND json_extract(a.value,'$.conversation_id')=? AND json_extract(a.value,'$.backend')=?)",
+        )
+        .bind(change.agents_json)
+        .bind(now)
+        .bind(user)
+        .bind(team)
+        .bind(change.slot)
+        .bind(change.conversation)
+        .bind(change.previous_backend)
+        .execute(&mut *tx)
+        .await?;
+        if roster.rows_affected() != 1 {
+            return Err(DbError::Conflict("Lead changed before provider switch".into()));
+        }
+        let patch = serde_json::json!({
+            "backend": change.backend, "provider_id": change.backend, "agent_id": change.agent_id,
+            "agent_source": change.agent_source, "assistant_id": change.assistant_id,
+            "current_model_id": change.model, "session_mode": change.mode, "current_mode_id": change.mode,
+            "thought_level": null, "cli_path": null, "assistant_mcp_fingerprint": null,
+        });
+        let conversation = sqlx::query(
+            "UPDATE conversations SET type=?,extra=json_patch(extra,?),updated_at=?
+             WHERE id=? AND user_id=? AND type=? AND json_extract(extra,'$.teamId')=? AND json_extract(extra,'$.slot_id')=?",
+        ).bind(change.agent_type).bind(patch.to_string()).bind(now).bind(change.conversation)
+            .bind(user).bind(change.previous_type).bind(team).bind(change.slot).execute(&mut *tx).await?;
+        if conversation.rows_affected() != 1 {
+            return Err(DbError::Conflict(
+                "Lead conversation does not match the current runtime".into(),
+            ));
+        }
+        // Both adapters use acp_session. Never resume a thread, mode or model
+        // belonging to a different CLI. Keep the unrelated session metadata.
+        let mut seed = serde_json::json!({"current_mode_id": change.mode, "config_selections": {"mode": change.mode}});
+        if !change.model.is_empty() {
+            seed["current_model_id"] = change.model.into();
+            seed["config_selections"]["model"] = change.model.into();
+        }
+        let session = sqlx::query(
+            "UPDATE acp_session SET agent_id=?,agent_source=?,session_id=NULL,
+             session_config=json_set(session_config,'$.runtime',json(?)),last_active_at=? WHERE conversation_id=?",
+        )
+        .bind(change.agent_id)
+        .bind(change.agent_source)
+        .bind(seed.to_string())
+        .bind(now)
+        .bind(change.conversation)
+        .execute(&mut *tx)
+        .await?;
+        if session.rows_affected() != 1 {
+            return Err(DbError::Conflict("Lead session is missing".into()));
+        }
+        sqlx::query(
+            "UPDATE conversation_assistant_snapshots SET agent_id=?,
+             assistant_definition_id=COALESCE((SELECT id FROM assistant_definitions
+               WHERE user_id=? AND assistant_id=? AND deleted_at IS NULL LIMIT 1),assistant_definition_id),
+             assistant_id=COALESCE(?,assistant_id),resolved_model_id=NULLIF(?,''),resolved_permission_value=?,
+             resolved_thought_level_value=NULL,updated_at=? WHERE conversation_id=?",
+        )
+        .bind(change.agent_id)
+        .bind(user)
+        .bind(change.assistant_id)
+        .bind(change.assistant_id)
+        .bind(change.model)
+        .bind(change.mode)
+        .bind(now)
+        .bind(change.conversation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -460,39 +580,76 @@ impl ITeamRepository for SqliteTeamRepository {
     // ── Tasks ────────────────────────────────────────────────────────
 
     async fn create_task(&self, user_id: &str, row: &TeamTaskRow) -> Result<(), DbError> {
-        let result = sqlx::query(
-            "INSERT INTO team_tasks \
+        self.create_plan(user_id, std::slice::from_ref(row)).await
+    }
+
+    async fn create_plan(&self, user_id: &str, rows: &[TeamTaskRow]) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for row in rows {
+            let result = sqlx::query(
+                "INSERT INTO team_tasks \
                 (id, team_id, subject, description, status, owner, \
                  blocked_by, blocks, metadata, kind, task_class, requires_review, \
                  exclusive_resource, contract, result_path, created_at, updated_at) \
              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
              WHERE EXISTS (SELECT 1 FROM teams t WHERE t.id = ? AND t.user_id = ?)",
+            )
+            .bind(&row.id)
+            .bind(&row.team_id)
+            .bind(&row.subject)
+            .bind(&row.description)
+            .bind(&row.status)
+            .bind(&row.owner)
+            .bind(&row.blocked_by)
+            .bind(&row.blocks)
+            .bind(&row.metadata)
+            .bind(&row.kind)
+            .bind(&row.task_class)
+            .bind(row.requires_review)
+            .bind(&row.exclusive_resource)
+            .bind(&row.contract)
+            .bind(&row.result_path)
+            .bind(row.created_at)
+            .bind(row.updated_at)
+            .bind(&row.team_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            if result.rows_affected() == 0 {
+                return Err(DbError::NotFound(format!("team {}", row.team_id)));
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn transition_check(&self, user: &str, before: &TeamTaskRow, after: &TeamTaskRow) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE team_tasks SET status=?, owner=?, kind=?, metadata=?, description=?, updated_at=?
+             WHERE id=? AND team_id=? AND status=? AND owner IS ? AND updated_at=? AND metadata IS ?
+             AND EXISTS (SELECT 1 FROM teams WHERE id=team_tasks.team_id AND user_id=?)",
         )
-        .bind(&row.id)
-        .bind(&row.team_id)
-        .bind(&row.subject)
-        .bind(&row.description)
-        .bind(&row.status)
-        .bind(&row.owner)
-        .bind(&row.blocked_by)
-        .bind(&row.blocks)
-        .bind(&row.metadata)
-        .bind(&row.kind)
-        .bind(&row.task_class)
-        .bind(row.requires_review)
-        .bind(&row.exclusive_resource)
-        .bind(&row.contract)
-        .bind(&row.result_path)
-        .bind(row.created_at)
-        .bind(row.updated_at)
-        .bind(&row.team_id)
-        .bind(user_id)
-        .execute(&self.pool)
+        .bind(&after.status)
+        .bind(&after.owner)
+        .bind(&after.kind)
+        .bind(&after.metadata)
+        .bind(&after.description)
+        .bind(after.updated_at)
+        .bind(&before.id)
+        .bind(&before.team_id)
+        .bind(&before.status)
+        .bind(&before.owner)
+        .bind(before.updated_at)
+        .bind(&before.metadata)
+        .bind(user)
+        .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(DbError::NotFound(format!("team {}", row.team_id)));
+            return Ok(false);
         }
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn find_task_by_id(
@@ -897,6 +1054,21 @@ impl ITeamRepository for SqliteTeamRepository {
         .await?;
         Ok(())
     }
+    async fn member_progress(&self, user: &str, team: &str) -> Result<Vec<(String, i64, String, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT json_extract(a.value,'$.slot_id'),m.created_at,m.type,COALESCE(m.status,'')
+             FROM teams t JOIN json_each(t.agents) a
+             JOIN conversations c ON c.id=json_extract(a.value,'$.conversation_id') AND c.user_id=t.user_id
+             JOIN messages m ON m.id=(SELECT id FROM messages WHERE conversation_id=c.id
+                 AND position='left' AND type IN ('tool_call','text','thinking','permission','request_permission')
+                 ORDER BY created_at DESC LIMIT 1)
+             WHERE t.user_id=? AND t.id=?",
+        )
+        .bind(user)
+        .bind(team)
+        .fetch_all(&self.pool)
+        .await?)
+    }
     async fn stalled_receipts(
         &self,
         user: &str,
@@ -921,26 +1093,41 @@ impl ITeamRepository for SqliteTeamRepository {
         &self,
         user: &str,
         team: &str,
-        slot: &str,
-        backend: &str,
-        model: &str,
-        until: i64,
+        window: TeamCapacityWindow<'_>,
     ) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO team_capacity_windows(team_id,slot_id,backend,model,blocked_at,retry_at)
-            SELECT id,?,?,?,?,? FROM teams WHERE id=? AND user_id=?
-            ON CONFLICT(team_id,slot_id,blocked_at) DO UPDATE SET retry_at=MAX(retry_at,excluded.retry_at)",
+            "INSERT INTO team_capacity_windows(team_id,slot_id,backend,model,blocked_at,retry_at,claude_account)
+            SELECT id,?,?,?,?,?,? FROM teams WHERE id=? AND user_id=?
+            ON CONFLICT(team_id,slot_id,blocked_at) DO UPDATE SET retry_at=MAX(retry_at,excluded.retry_at),
+                claude_account=excluded.claude_account",
         )
-        .bind(slot)
-        .bind(backend)
-        .bind(model)
+        .bind(window.slot)
+        .bind(window.backend)
+        .bind(window.model)
         .bind(now_ms())
-        .bind(until)
+        .bind(window.until)
+        .bind(window.claude_account)
         .bind(team)
         .bind(user)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+    async fn can_release_switched_claude_window(
+        &self,
+        user: &str,
+        team: &str,
+        window: TeamCapacityWindow<'_>,
+    ) -> Result<bool, DbError> {
+        self.switched_window(user, team, window, false).await
+    }
+    async fn release_switched_claude_window(
+        &self,
+        user: &str,
+        team: &str,
+        window: TeamCapacityWindow<'_>,
+    ) -> Result<bool, DbError> {
+        self.switched_window(user, team, window, true).await
     }
     async fn active_capacity_windows(
         &self,

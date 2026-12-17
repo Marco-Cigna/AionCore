@@ -25,6 +25,7 @@ pub(crate) enum WorkSource {
     ShutdownRejected,
     TaskAssignment,
     CheckCompleted,
+    TeamProgress,
     RecoveryDrain,
 }
 
@@ -43,6 +44,7 @@ impl WorkSource {
             Self::ShutdownRejected => "Lead woke after a shutdown was declined.",
             Self::TaskAssignment => "A task was assigned.",
             Self::CheckCompleted => "A check finished.",
+            Self::TeamProgress => "Worker progress update.",
             Self::RecoveryDrain => "Lead woke to recover queued work.",
             Self::UserMessage | Self::UserCommand | Self::UserIntervention | Self::LeadIntervention => return None,
         })
@@ -62,6 +64,7 @@ impl WorkSource {
             | Self::IdleNotification
             | Self::InterruptedNotification
             | Self::CheckCompleted
+            | Self::TeamProgress
             | Self::RecoveryDrain => WorkPriority::Background,
         }
     }
@@ -89,6 +92,7 @@ impl WorkSource {
                 | Self::ShutdownRejected
                 | Self::TaskAssignment
                 | Self::CheckCompleted
+                | Self::TeamProgress
                 | Self::RecoveryDrain
         )
     }
@@ -112,6 +116,7 @@ impl fmt::Display for WorkSource {
             Self::ShutdownRejected => "shutdown_rejected",
             Self::TaskAssignment => "task_assignment",
             Self::CheckCompleted => "check_completed",
+            Self::TeamProgress => "team_progress",
             Self::RecoveryDrain => "recovery_drain",
         };
         formatter.write_str(value)

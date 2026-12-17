@@ -1,3 +1,5 @@
+pub(crate) mod verification;
+pub(crate) mod workflow;
 use std::sync::Arc;
 
 use aionui_api_types::{TeamTaskChange, TeamTaskClass, TeamTaskContract, TeamTaskKind};
@@ -149,6 +151,11 @@ impl TaskBoard {
         Ok(task)
     }
 
+    pub(crate) async fn lookup(&self, team_id: &str, id: &str) -> Result<Option<TeamTask>, TeamError> {
+        let row = self.repo.find_task_by_id(&self.user_id, team_id, id).await?;
+        Ok(row.as_ref().map(TeamTask::from_row).transpose()?)
+    }
+
     pub async fn update_task(&self, team_id: &str, task_id: &str, update: &TaskUpdate) -> Result<TeamTask, TeamError> {
         let existing = self
             .repo
@@ -156,12 +163,31 @@ impl TaskBoard {
             .await?
             .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
 
+        let mut metadata = update.metadata.clone();
+        if existing.metadata.is_some() {
+            let task = TeamTask::from_row(&existing)?;
+            if task.verification() == Some("verifying") && update.status != Some(TaskStatus::Deleted) {
+                return Err(TeamError::InvalidRequest("Snapshot verification is in progress".into()));
+            }
+            let reopen = task.verification() == Some("verified")
+                && matches!(update.status, Some(TaskStatus::Pending | TaskStatus::InProgress));
+            let override_result = matches!(task.verification(), Some("repair" | "escalated"))
+                && update.status == Some(TaskStatus::Completed);
+            if (reopen || override_result)
+                && let Some(mut meta) = task.metadata
+            {
+                for key in ["verification", "token", "attempt", "outcome"] {
+                    meta.as_object_mut().map(|o| o.remove(key));
+                }
+                metadata = Some(meta);
+            }
+        }
         let params = UpdateTaskParams {
             status: update.status.map(|s| s.to_string()),
             description: update.description.clone(),
             owner: update.owner.clone(),
             blocked_by: update.blocked_by.as_ref().map(serde_json::to_string).transpose()?,
-            metadata: update.metadata.as_ref().map(serde_json::to_string).transpose()?,
+            metadata: metadata.as_ref().map(serde_json::to_string).transpose()?,
             kind: update.kind.map(|k| k.as_str().to_owned()),
             task_class: update.task_class.map(|c| c.as_str().to_owned()),
             requires_review: update.requires_review,

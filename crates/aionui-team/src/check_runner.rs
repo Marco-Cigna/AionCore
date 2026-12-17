@@ -43,6 +43,7 @@ pub struct RunCheckCompletion {
     pub duration_ms: u64,
     pub log_path: PathBuf,
     pub output_tail: String,
+    pub build_failed: bool,
     pub total_lines: usize,
 }
 
@@ -79,6 +80,15 @@ pub fn spawn_background_check(
     resource_locks: Arc<TeamResourceLocks>,
     on_complete: CheckCompletionCallback,
 ) -> StartedCheck {
+    spawn_tracked_check(request, resource_locks, || {}, on_complete)
+}
+
+pub(crate) fn spawn_tracked_check(
+    request: RunCheckRequest,
+    resource_locks: Arc<TeamResourceLocks>,
+    on_start: impl FnOnce() + Send + 'static,
+    on_complete: CheckCompletionCallback,
+) -> StartedCheck {
     let check_id = generate_id();
     let log_path = check_log_path(&request.workspace, &request.team_id, &check_id);
     let started = StartedCheck {
@@ -103,6 +113,7 @@ pub fn spawn_background_check(
             None
         };
 
+        on_start();
         let start = Instant::now();
         let cwd = request
             .cwd
@@ -131,7 +142,11 @@ pub fn spawn_background_check(
         let (exit_code, timed_out) =
             execute_shell_command(&request.command, cwd.as_deref(), request.timeout_secs, &sink).await;
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (output_tail, total_lines) = lock_sink(&sink).finish();
+        let (output_tail, total_lines, build_failed) = {
+            let mut log = lock_sink(&sink);
+            let (tail, total) = log.finish();
+            (tail, total, log.build_failed)
+        };
 
         info!(
             team_id = %request.team_id,
@@ -144,6 +159,8 @@ pub fn spawn_background_check(
             "team_run_check finished"
         );
 
+        // The command has exited. A completion handler can immediately dispatch a dependent task.
+        drop(_lock_guard);
         on_complete(RunCheckCompletion {
             check_id,
             slot_id: request.slot_id,
@@ -154,6 +171,7 @@ pub fn spawn_background_check(
             duration_ms,
             log_path,
             output_tail,
+            build_failed,
             total_lines,
         })
         .await;
@@ -166,6 +184,8 @@ pub fn spawn_background_check(
 pub fn format_check_completion_message(completion: &RunCheckCompletion) -> String {
     let status_label = if completion.timed_out {
         "TIMED OUT".to_owned()
+    } else if completion.build_failed && completion.exit_code == Some(0) {
+        "BUILD FAILED reported despite exit 0".to_owned()
     } else if completion.exit_code == Some(0) {
         "PASSED (exit 0)".to_owned()
     } else {
@@ -194,6 +214,7 @@ struct LogSink {
     open_error: Option<std::io::Error>,
     tail: VecDeque<String>,
     tail_limit: usize,
+    build_failed: bool,
     total_lines: usize,
 }
 
@@ -213,6 +234,7 @@ impl LogSink {
             tail: VecDeque::with_capacity(tail_limit + 1),
             tail_limit,
             total_lines: 0,
+            build_failed: false,
         }
     }
 
@@ -225,7 +247,10 @@ impl LogSink {
             self.file = None;
         }
         self.total_lines += 1;
-        self.tail.push_back(String::from_utf8_lossy(line).into_owned());
+        let text = String::from_utf8_lossy(line);
+        // A wrapper may swallow a failing Gradle exit code before the tail rolls over.
+        self.build_failed |= text.trim() == "BUILD FAILED" || text.trim().starts_with("BUILD FAILED in ");
+        self.tail.push_back(text.into_owned());
         if self.tail.len() > self.tail_limit {
             self.tail.pop_front();
         }
@@ -370,6 +395,16 @@ async fn kill_tree(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_subbuild_survives_tail_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = LogSink::open(&dir.path().join("check.log"), 1);
+        sink.push_line(b"BUILD FAILED in 20s");
+        sink.push_line(b"wrapper finished");
+        assert!(!sink.finish().0.contains("FAILED"));
+        assert!(sink.build_failed);
+    }
 
     #[test]
     fn log_sink_keeps_last_n_lines_and_writes_full_log() {

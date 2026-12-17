@@ -227,6 +227,10 @@ impl TeammateManager {
         slots.values().map(|s| s.agent.clone()).collect()
     }
 
+    pub(crate) async fn lookup_task(&self, id: &str) -> Result<Option<TeamTask>, TeamError> {
+        self.task_board.lookup(&self.team_id, id).await
+    }
+
     pub async fn list_tasks(&self) -> Result<Vec<TeamTask>, TeamError> {
         self.task_board.list_tasks(&self.team_id).await
     }

@@ -367,6 +367,14 @@ impl MailboxMessage {
 }
 
 impl TeamTask {
+    pub(crate) fn verification(&self) -> Option<&str> {
+        self.metadata
+            .as_ref()?
+            .get("verification")?
+            .as_str()
+            .filter(|s| matches!(*s, "verifying" | "verified" | "repair" | "escalated"))
+    }
+
     pub fn from_row(row: &TeamTaskRow) -> Result<Self, serde_json::Error> {
         let status = TaskStatus::parse(&row.status).unwrap_or(TaskStatus::Pending);
         let blocked_by: Vec<String> = serde_json::from_str(&row.blocked_by)?;

@@ -1807,7 +1807,19 @@ pub(crate) mod workspace_harness {
         task_manager: Arc<dyn IWorkerTaskManager>,
     ) -> ServiceHarness {
         let team_repo = Arc::new(FullMockTeamRepo::new());
-        let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
+        let (svc, conv_repo, broadcaster) = setup_with_team_storage(team_repo.clone(), rows, task_manager.clone());
+        (svc, team_repo, task_manager, conv_repo, broadcaster)
+    }
+
+    pub(crate) fn setup_with_team_storage(
+        team_repo_dyn: Arc<dyn ITeamRepository>,
+        rows: Vec<AgentMetadataRow>,
+        task_manager: Arc<dyn IWorkerTaskManager>,
+    ) -> (
+        Arc<TeamSessionService>,
+        Arc<MockConversationRepo>,
+        Arc<RecordingBroadcaster>,
+    ) {
         let conv_repo = Arc::new(MockConversationRepo::new());
         let broadcaster = Arc::new(RecordingBroadcaster::new());
         let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster.clone();
@@ -1829,7 +1841,7 @@ pub(crate) mod workspace_harness {
             Arc::new(NoopCancellationPort),
             Arc::new(std::path::PathBuf::from("/tmp/aioncore-test")),
         );
-        (svc, team_repo, task_manager, conv_repo, broadcaster)
+        (svc, conv_repo, broadcaster)
     }
 
     pub(crate) async fn force_team_workspace(repo: &Arc<FullMockTeamRepo>, team_id: &str, workspace: &str) {

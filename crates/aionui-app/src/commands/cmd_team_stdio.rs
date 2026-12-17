@@ -170,6 +170,9 @@ struct SpawnAgentParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskCreateParams {
+    /// Lead only. Ordered work items with subject, optional description, kind, task_class, contract, exclusive_resource and after (earlier zero-based indices). The parent becomes the final integration gate.
+    #[serde(default)]
+    workstreams: Option<Vec<serde_json::Value>>,
     /// Task subject.
     subject: String,
     /// Task description.
@@ -237,6 +240,12 @@ struct TaskUpdateParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunCheckParams {
+    /// Short name for the check.
+    #[serde(default)]
+    label: Option<String>,
+    /// Detach a final check of your own in-progress task into a private Git source snapshot. Run relative commands only. Pass completes task, failure queues bounded repair.
+    #[serde(default)]
+    verify_task_id: Option<String>,
     /// Shell command to run asynchronously.
     command: String,
     /// Optional working directory.
@@ -405,6 +414,7 @@ impl TeamStdioServer {
     async fn task_create(&self, Parameters(params): Parameters<TaskCreateParams>) -> CallToolResult {
         let mut args = serde_json::json!({
             "subject": params.subject,
+            "workstreams": params.workstreams,
             "description": params.description,
             "owner": params.owner,
             "blocked_by": params.blocked_by,
@@ -451,6 +461,8 @@ impl TeamStdioServer {
     async fn run_check(&self, Parameters(params): Parameters<RunCheckParams>) -> CallToolResult {
         let mut args = serde_json::json!({
             "command": params.command,
+            "label": params.label,
+            "verify_task_id": params.verify_task_id,
             "cwd": params.cwd,
             "exclusive_resource": params.exclusive_resource,
             "timeout_secs": params.timeout_secs,
@@ -485,6 +497,15 @@ impl TeamStdioServer {
             &serde_json::json!({ "slot_id": params.slot_id, "new_name": params.new_name }),
         )
         .await
+    }
+
+    #[tool(
+        name = "team_clear_worker_cooldowns",
+        description = "Recheck this team's Claude workers after a local account switch. Clear stale cooldowns and resume eligible queued work. Active limits and busy workers are protected. Lead only."
+    )]
+    async fn clear_worker_cooldowns(&self) -> CallToolResult {
+        self.forward_to_tcp("team_clear_worker_cooldowns", &serde_json::json!({}))
+            .await
     }
 
     #[tool(
@@ -955,7 +976,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 14, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 15, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()

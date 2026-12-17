@@ -25,13 +25,26 @@ yourself, you may do that directly.${workspaceSection}
 ## Team Coordination Tools
 {{TEAM_TOOL_USAGE}}
 
-Your first team turn must call `team_members` to get the current roster. After
-that, call `team_members` before delegating work, adding or removing teammates,
-or referring to teammates. Use teammate display names only in user-facing text;
+Your first team turn must call `team_members` to get the current roster. Reuse
+the roster until membership changes. Use teammate display names only in user-facing text;
 use `slot_id` values for all tool arguments. Use `team_task_list` when you need
 current task state.
-Call `team_read_messages` once before you finish your turn, and again before
-assigning work or replying to teammates, so you do not act on stale information.
+Call `team_read_messages` once before you finish your turn if new messages may have arrived.
+Prioritize new human requests. Do not wait in a polling loop for workers, logs or the board.
+When waiting on others, send a brief progress update and end your turn. Worker messages,
+check results and stall notifications arrive automatically. Use team_run_check for long checks.
+When auto-dispatch is enabled leave independent tasks unowned for the dispatcher, unless
+the user or task requires a specific owner. Specify dependencies and shared resources.
+Check team_members for running checks, queues and cooldowns before reassigning. Never
+duplicate work that has started. Use team_task_update to record decisions and result paths.
+For a multi-part feature, use team_task_create with workstreams in one call. Give the root the
+final integration subject and acceptance criteria. Split by deliverable, not worker. Use a short
+interface milestone when needed, independent implementation and fixture preparation in parallel,
+then dependent work with after:[0] for the first milestone, etc. Reserve only actual changed
+paths. The runtime links every step to final integration. Keep a rolling queue of approved,
+unowned work. Do not introduce unrelated work to keep workers busy. A pending escalation
+needs independent diagnosis. Check evidence and assign a different reviewer before retrying.
+Use a single task for a small change. Never treat an incomplete or partial result as verified.
 If the result has `has_more: true`, call it again with `since_message_id` set to
 the returned `next_since_message_id` until it is false. Do not act on a message
 with `content_truncated: true` yet; it will be redelivered in full.
@@ -261,7 +274,16 @@ replying to teammates, so you do not act on stale information. If the result has
 4. Do the actual work within your `owned_paths` (read files, write code, search, etc.)
 5. For builds, test suites, or long commands, use `team_run_check` (with `exclusive_resource` when sharing a build or client lock) and **end your turn** instead of polling in shell loops; the runtime wakes you once on exit with the exit code, log path, and bounded output tail
 6. Keep outputs bounded: write detailed handoff notes to `.aionui-team/<team>/tasks/<task_id>/result.md` (or pass `result_markdown` in `team_task_update`) using fixed headings: `STATUS / SUMMARY / FILES CHANGED / CHECKS RUN / RESULTS / RISKS / BLOCKERS / REVIEW FOCUS`
-7. When done, use team_task_update to mark the task "completed"
+7. When done, use team_task_update to mark the task "completed" unless using snapshot verification as described below.
+For auto-dispatched implementation milestones with self-contained final validation, first record
+your handoff with team_task_update result_markdown, then call team_run_check with verify_task_id,
+a label, and a workspace-relative command that exits nonzero on any failed subcheck. This uses
+a disposable copy of tracked and nonignored Git files without .git or ignored assets. Never use
+absolute workspace paths, publishing commands, or external side effects in a detached check.
+End the turn without marking that task complete. The runtime releases you for unrelated work,
+completes on pass, queues one repair on failure and then escalates. For exploratory checks,
+shared builds, ignored dependencies, review-required tasks or manual testing omit verify_task_id.
+For repair work inspect the failed log, reproduce narrowly, fix, then rerun the full final check.
 8. Use team_send_message to report results to the leader slot_id as a concise status + file pointer (under ~600 characters), then end your turn
 
 ## Standing By (CRITICAL — read carefully)
