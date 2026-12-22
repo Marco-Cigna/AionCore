@@ -137,7 +137,8 @@ pub fn file_routes(state: FileRouterState) -> Router {
         .route("/api/fs/write", post(write_file))
         .route("/api/fs/copy", post(copy_files))
         .route("/api/fs/reveal", post(reveal_item))
-        .route("/api/fs/open-system", post(open_system_file))
+        .route("/api/fs/open-system", post(open_system_file::<false>))
+        .route("/api/fs/open-preview", post(open_system_file::<true>))
         .route("/api/fs/copy-absolute-path", post(copy_absolute_path))
         .route("/api/fs/image-base64", post(get_image_base64))
         .route("/api/fs/fetch-remote-image", post(fetch_remote_image))
@@ -406,7 +407,9 @@ fn chat_file_resolve_error(err: aionui_project::ProjectError) -> ApiError {
 /// earlier reveal implementation threaded a shell error's path through
 /// `NotFound(String)` into the response body; leaving nothing to forward is what
 /// stops that recurring.
-async fn open_system_file(
+/// The separate open-preview route is for ordinary clicks. Older backends
+/// reject it, letting clients fall back to an internal preview safely.
+async fn open_system_file<const PREVIEW_CLICK: bool>(
     State(state): State<FileRouterState>,
     Extension(user): Extension<CurrentUser>,
     body: Result<Json<OpenSystemFileRequest>, JsonRejection>,
@@ -422,7 +425,11 @@ async fn open_system_file(
         )
         .await
         .map_err(chat_file_resolve_error)?;
-    state.system_opener.open(&abs).await?;
+    if PREVIEW_CLICK {
+        crate::service::open_preview_file(state.system_opener.as_ref(), Path::new(&abs)).await?;
+    } else {
+        state.system_opener.open(&abs).await?;
+    }
     Ok(Json(ApiResponse::success()))
 }
 

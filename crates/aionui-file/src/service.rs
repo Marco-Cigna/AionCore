@@ -19,6 +19,24 @@ use crate::types::{
     ContentUpdateEvent, ContentUpdateOperation, CopyResult, DirOrFile, FileMetadata, WorkspaceFlatFile,
 };
 
+/// Open only supported preview targets on a normal click. Check the final
+/// filesystem target since a project entry can be a symlink. Do not disclose
+/// the resolved path in errors returned to the renderer.
+pub async fn open_preview_file(opener: &dyn crate::ISystemFileOpener, path: &Path) -> Result<(), FileError> {
+    let target = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| FileError::TargetNotFound)?;
+    let extension = target.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    if !["png", "html", "htm"]
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+    {
+        return Err(FileError::Forbidden("Unsupported preview target".into()));
+    }
+    let path = target.to_str().ok_or(FileError::TargetNotFound)?;
+    opener.open(path).await
+}
+
 /// Maximum number of files returned by `list_workspace_files`.
 const MAX_WORKSPACE_FILES: usize = 20_000;
 
