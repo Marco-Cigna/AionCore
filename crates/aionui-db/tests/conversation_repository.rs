@@ -119,6 +119,49 @@ async fn create_get_update_delete_lifecycle() {
 }
 
 #[tokio::test]
+async fn startup_recovery_index_tracks_only_interrupted_output_in_order() {
+    let (repo, db) = setup().await;
+    let conv = make_conversation("recovery");
+    repo.create(&conv).await.unwrap();
+    for (at, position, kind, status) in [
+        (6, "left", "tool_group", "work"),
+        (5, "left", "text", "finish"),
+        (4, "left", "thinking", "pending"),
+        (3, "left", "tool_call", "work"),
+        (2, "right", "text", "pending"),
+        (1, "left", "text", "pending"),
+    ] {
+        let mut msg = make_message(&conv.id, "fixture");
+        msg.created_at = at;
+        msg.position = Some(position.into());
+        msg.r#type = kind.into();
+        msg.status = Some(status.into());
+        repo.insert_message(&conv.user_id, &msg).await.unwrap();
+    }
+    let rows = repo.list_stale_runtime_messages().await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.message.created_at).collect::<Vec<_>>(),
+        [1, 3, 4, 6]
+    );
+    let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(
+        "EXPLAIN QUERY PLAN SELECT c.user_id, m.* FROM messages m \
+         INNER JOIN conversations c ON c.id = m.conversation_id \
+         WHERE m.position = 'left' AND m.status IN ('work', 'pending') \
+         AND m.type IN ('text', 'thinking', 'tool_call', 'tool_group') ORDER BY m.created_at ASC",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(plan.iter().any(|row| row.3.contains("idx_messages_startup_recovery")));
+    assert!(!plan.iter().any(|row| row.3.contains("TEMP B-TREE")));
+    sqlx::query("UPDATE messages SET status = 'finish'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(repo.list_stale_runtime_messages().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn delete_conversation_cascades_messages() {
     let (repo, db) = setup().await;
     let conv = make_conversation("cascade");

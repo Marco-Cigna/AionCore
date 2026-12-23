@@ -188,6 +188,7 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/tasks", get(list_tasks))
         .route("/api/teams/{id}/activity", get(list_activity))
         .route("/api/teams/{id}/usage", get(get_team_usage))
+        .route("/api/teams/{id}/performance", get(get_team_performance))
         .route(
             "/api/teams/{id}/efficiency-settings",
             get(get_efficiency_settings).patch(update_efficiency_settings),
@@ -295,6 +296,8 @@ async fn remove_team(
 #[derive(serde::Deserialize)]
 struct ActivityQuery {
     #[serde(default)]
+    include_open: bool,
+    #[serde(default)]
     limit: Option<i64>,
     /// Comma-separated task ids. When present, `list_tasks` returns exactly
     /// those tasks (dependency resolution) instead of the newest `limit`.
@@ -334,7 +337,10 @@ async fn list_tasks(
     let ids = parse_ids(query.ids.as_deref());
     let tasks = if ids.is_empty() {
         let limit = query.limit.unwrap_or(DEFAULT_ACTIVITY_LIMIT);
-        state.service.list_team_tasks(&user.id, &id, limit).await?
+        state
+            .service
+            .list_board_tasks(&user.id, &id, limit, query.include_open)
+            .await?
     } else {
         state.service.list_team_tasks_by_ids(&user.id, &id, &ids).await?
     };
@@ -682,6 +688,22 @@ struct TeamUsageQueryParams {
     task_id: Option<String>,
     since_ms: Option<i64>,
     limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct PerformanceQuery {
+    hours: u32,
+}
+
+async fn get_team_performance(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Query(query): Query<PerformanceQuery>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.performance(&user.id, &id, query.hours).await?,
+    )))
 }
 
 async fn get_team_usage(

@@ -1682,3 +1682,68 @@ async fn quota_windows_are_scoped_to_the_team_owner_and_expire() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn worker_intervals_survive_repository_reopen_and_are_scoped_and_bounded() {
+    let (repo, db) = repo().await;
+    repo.create_team(&make_team("a", "team")).await.unwrap();
+    repo.record_worker_interval("wrong", "a", 0, 100, "{}").await.unwrap();
+    repo.record_worker_interval(DEFAULT_USER_ID, "a", 100, 200, "{}")
+        .await
+        .unwrap();
+    let reopened = SqliteTeamRepository::new(db.pool().clone());
+    assert!(reopened.worker_intervals("wrong", "a", 0).await.unwrap().is_empty());
+    assert_eq!(
+        reopened.worker_intervals(DEFAULT_USER_ID, "a", 0).await.unwrap(),
+        vec![(100, 200, "{}".into())]
+    );
+    reopened
+        .record_worker_interval(DEFAULT_USER_ID, "a", 604_800_300, 604_810_300, "{}")
+        .await
+        .unwrap();
+    assert_eq!(repo.worker_intervals(DEFAULT_USER_ID, "a", 0).await.unwrap().len(), 1);
+    repo.delete_team(DEFAULT_USER_ID, "a").await.unwrap();
+    repo.create_team(&make_team("a", "team")).await.unwrap();
+    assert!(
+        reopened
+            .worker_intervals(DEFAULT_USER_ID, "a", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn measured_completions_are_stable_on_edit_and_reset_on_reopen() {
+    let (repo, _db) = repo().await;
+    let user = DEFAULT_USER_ID;
+    repo.create_team(&make_team("t", "Team")).await.unwrap();
+    let mut task = make_task("task", "t", "Test");
+    task.status = "completed".into();
+    task.updated_at = 1000;
+    repo.create_task(user, &task).await.unwrap();
+    repo.enable_performance(user, "t").await.unwrap();
+    repo.append_to_blocks(user, "t", "task", "next").await.unwrap();
+    let first = repo.performance_rows(user, "t", 0, 2000).await.unwrap();
+    assert_eq!((first.completed[0].2, first.completed[0].3), (1000, true));
+    for status in ["pending", "completed"] {
+        repo.update_task(
+            user,
+            "t",
+            "task",
+            &UpdateTaskParams {
+                status: Some(status.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = repo.performance_rows(user, "t", 0, now_ms()).await.unwrap();
+        if status == "pending" {
+            assert!(rows.completed.is_empty());
+        } else {
+            assert!(!rows.completed[0].3);
+            assert!(rows.completed[0].2 > 1000);
+        }
+    }
+}

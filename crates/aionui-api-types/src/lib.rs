@@ -219,8 +219,8 @@ pub use team::{
     TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamSleepAgentResponse,
     TeamSlotBlockedReason, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange,
     TeamTaskChangedPayload, TeamTaskClass, TeamTaskContract, TeamTaskKind, TeamTaskResponse, TeamTaskResultResponse,
-    TeamTaskUsageSummary, TeamTurnUsageRecord, TeamUsageAggregate, TeamUsageSummaryResponse, TeammateMessagePayload,
-    UpdateTeamEfficiencySettingsRequest, assistant_mcp_binding_fingerprint,
+    TeamTaskUsageSummary, TeamTurnUsageRecord, TeamUsageAggregate, TeamUsageSummaryResponse, TeamWorkerTime,
+    TeammateMessagePayload, UpdateTeamEfficiencySettingsRequest, assistant_mcp_binding_fingerprint,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{

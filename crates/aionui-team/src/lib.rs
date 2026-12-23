@@ -14,6 +14,7 @@ pub mod mailbox;
 pub mod mcp;
 mod member_runtime;
 pub mod message_projection;
+mod performance;
 pub mod ports;
 pub mod prompt_dump;
 pub mod prompts;

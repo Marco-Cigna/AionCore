@@ -1,6 +1,27 @@
 use crate::error::DbError;
 use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
 
+/// Timings only. No prompts, chat bodies or command lines.
+#[derive(Default, Debug)]
+pub struct PerformanceRows {
+    pub completed: Vec<(String, i64, i64, bool)>,
+    pub assignments: Vec<(i64, Option<i64>)>,
+    pub limits: Vec<(String, String, i64, i64)>,
+    pub lead: Vec<(i64, i64, Option<i64>)>,
+    pub waits: Vec<(String, String, i64, i64)>,
+    pub recording_since: Option<i64>,
+}
+
+/// Internal projection only. Tool metadata is classified before crossing the team API.
+#[derive(sqlx::FromRow)]
+pub struct MemberProgress {
+    pub slot: String,
+    pub at: i64,
+    pub kind: String,
+    pub status: String,
+    pub tool_meta: Option<String>,
+}
+
 /// Switch the runtime binding without replacing the conversation or its history.
 pub struct LeadRuntimeSwitch<'a> {
     pub slot: &'a str,
@@ -349,8 +370,70 @@ pub trait ITeamRepository: Send + Sync {
     async fn record_assignment_start(&self, _user: &str, _team: &str, _receipt: &str, _at: i64) -> Result<(), DbError> {
         Ok(())
     }
-    /// Slot, latest conversation activity time, message kind and delivery status.
-    async fn member_progress(&self, _user: &str, _team: &str) -> Result<Vec<(String, i64, String, String)>, DbError> {
+    async fn enable_performance(&self, _user: &str, _team: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn performance_rows(
+        &self,
+        _user: &str,
+        _team: &str,
+        _since: i64,
+        _now: i64,
+    ) -> Result<PerformanceRows, DbError> {
+        Ok(PerformanceRows::default())
+    }
+    async fn record_lead_batch(
+        &self,
+        _user: &str,
+        _team: &str,
+        _turn: &str,
+        _ids: &[String],
+        _at: i64,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn record_lock_wait(
+        &self,
+        _user: &str,
+        _team: &str,
+        _slot: &str,
+        _resource: &str,
+        _start: i64,
+        _end: i64,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn record_capacity_at(
+        &self,
+        user: &str,
+        team: &str,
+        window: TeamCapacityWindow<'_>,
+        _at: i64,
+    ) -> Result<(), DbError> {
+        self.record_capacity_window(user, team, window).await
+    }
+    /// Closed observation intervals only. The payload contains slot IDs and phase codes.
+    async fn record_worker_interval(
+        &self,
+        _user: &str,
+        _team: &str,
+        _start: i64,
+        _end: i64,
+        _phases: &str,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn worker_intervals(
+        &self,
+        _user: &str,
+        _team: &str,
+        _since: i64,
+    ) -> Result<Vec<(i64, i64, String)>, DbError> {
+        Ok(Vec::new())
+    }
+
+    async fn member_progress(&self, _user: &str, _team: &str) -> Result<Vec<MemberProgress>, DbError> {
         Ok(vec![])
     }
     async fn stalled_receipts(

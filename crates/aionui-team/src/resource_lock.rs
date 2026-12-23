@@ -26,6 +26,7 @@ pub struct TeamResourceLocks {
 pub struct ResourceLockGuard {
     resource: String,
     holders: Arc<DashMap<String, ActiveLockHolder>>,
+    pub(crate) waited: Option<(i64, i64)>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -53,7 +54,14 @@ impl TeamResourceLocks {
             .entry(key.clone())
             .or_insert_with(|| Arc::new(Semaphore::new(1)))
             .clone();
-        let permit = sem.acquire_owned().await.expect("resource lock semaphore never closed");
+        let (permit, waited) = match sem.clone().try_acquire_owned() {
+            Ok(permit) => (permit, None),
+            Err(_) => {
+                let start = now_ms();
+                let permit = sem.acquire_owned().await.expect("resource lock semaphore never closed");
+                (permit, Some((start, now_ms())))
+            }
+        };
         self.holders.insert(
             key.clone(),
             ActiveLockHolder {
@@ -65,6 +73,7 @@ impl TeamResourceLocks {
         ResourceLockGuard {
             resource: key,
             holders: Arc::clone(&self.holders),
+            waited,
             _permit: permit,
         }
     }

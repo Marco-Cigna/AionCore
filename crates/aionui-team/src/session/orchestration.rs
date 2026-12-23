@@ -11,6 +11,7 @@ use std::sync::Mutex;
 pub(crate) struct Orchestration {
     pub(crate) defer_until: DashMap<String, i64>,
     pub(crate) checks: DashMap<String, BackgroundCheck>,
+    pub(crate) verification_checks: DashMap<String, BackgroundCheck>,
     notices: Mutex<BTreeMap<String, String>>,
     previous: Mutex<BTreeMap<String, Value>>,
     reads: Mutex<BTreeMap<String, (String, Instant, String)>>,
@@ -21,8 +22,10 @@ pub(crate) struct BackgroundCheck {
     slot: String,
     task_id: Option<String>,
     since: i64,
+    resource: Option<String>,
     running: bool,
     tests: bool,
+    activity: &'static str,
 }
 
 impl BackgroundCheck {
@@ -44,26 +47,38 @@ impl Orchestration {
         slot: &str,
         task_id: Option<String>,
         command: &str,
-        needs_lock: bool,
+        resource: Option<&str>,
     ) {
         // Only label recognizable test invocations. Never send shell text to the board.
         static TEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)(?:^|[\s;&|])(?:cargo(?:\s+\+\S+)?\s+test|(?:npm|pnpm|yarn|bun|go|dotnet|mvn)\s+(?:run\s+)?test|(?:npx\s+)?(?:pytest|vitest|jest|playwright\s+test)|python(?:3)?\s+-m\s+(?:pytest|unittest)|[^\s;&|]*gradle(?:w)?(?:\.bat)?\s+(?:[^;&|\r\n]*\s+)?(?:[:\w.-]*:)?(?:test|[\w.-]*(?:gameTest|integrationTest|unitTest|clientTest|serverTest)[\w.-]*))(?:\s|$|[;&|])").expect("test command regex")
         });
-        self.checks.insert(
+        let resource = resource.map(str::trim).filter(|s| !s.is_empty());
+        let target = if key.starts_with("verification/") {
+            &self.verification_checks
+        } else {
+            &self.checks
+        };
+        target.insert(
             key,
             BackgroundCheck {
                 slot: slot.to_owned(),
                 task_id,
                 since: now_ms(),
-                running: !needs_lock,
+                resource: resource.map(str::to_owned),
+                running: resource.is_none(),
                 tests: TEST.is_match(command),
+                activity: tool_activity::command_kind(command),
             },
         );
     }
 
     pub(crate) fn start_check(&self, key: &str) {
-        if let Some(mut check) = self.checks.get_mut(key) {
+        if let Some(mut check) = self
+            .checks
+            .get_mut(key)
+            .or_else(|| self.verification_checks.get_mut(key))
+        {
             check.running = true;
             check.since = now_ms();
         }
@@ -146,9 +161,9 @@ impl TeamSession {
             {
                 continue;
             }
-            let last = progress.iter().find(|p| p.0 == slot);
+            let last = progress.iter().find(|p| p.slot == slot);
             let active = state.as_ref().is_some_and(|s| s.active_batch.is_some());
-            let since = task.updated_at.max(last.map_or(0, |p| p.1)).max(
+            let since = task.updated_at.max(last.map_or(0, |p| p.at)).max(
                 state
                     .as_ref()
                     .and_then(|s| s.active_turn_started_at_ms)
@@ -162,7 +177,7 @@ impl TeamSession {
                 if age < 300_000 {
                     continue;
                 }
-                if last.is_some_and(|p| p.2 == "tool_call" && p.3 == "work") {
+                if last.is_some_and(|p| p.kind == "tool_call" && p.status == "work") {
                     "long command still active; check progress, do not duplicate"
                 } else {
                     "active turn without recent progress; inspect before intervening"
@@ -221,12 +236,12 @@ impl TeamSession {
     }
 
     pub(crate) async fn live_state(&self, tasks: &[TeamTask]) -> BTreeMap<String, Value> {
+        self.try_live_state(tasks).await.unwrap_or_default()
+    }
+
+    pub(super) async fn try_live_state(&self, tasks: &[TeamTask]) -> Result<BTreeMap<String, Value>, TeamError> {
         let mut result = BTreeMap::new();
-        let progress = self
-            .repo
-            .member_progress(&self.user_id, self.team_id())
-            .await
-            .unwrap_or_default();
+        let progress = self.repo.member_progress(&self.user_id, self.team_id()).await?;
         let locks = self.resource_locks().active_locks();
         let done: HashSet<_> = tasks
             .iter()
@@ -241,6 +256,7 @@ impl TeamSession {
                 .orchestration
                 .checks
                 .iter()
+                .chain(self.orchestration.verification_checks.iter())
                 .filter(|e| e.slot == slot)
                 .map(|e| e.value().clone())
                 .collect::<Vec<_>>();
@@ -252,12 +268,12 @@ impl TeamSession {
                     t.owner.as_deref() == Some(slot) && matches!(t.status, TaskStatus::InProgress | TaskStatus::Pending)
                 })
                 .collect::<Vec<_>>();
-            let latest = progress.iter().find(|p| p.0 == slot);
+            let latest = progress.iter().find(|p| p.slot == slot);
             let active = s.as_ref().is_some_and(|s| s.active_batch.is_some());
             let waiting = active
                 && latest.is_some_and(|p| {
-                    matches!(p.2.as_str(), "permission" | "request_permission")
-                        && !matches!(p.3.as_str(), "finish" | "error")
+                    matches!(p.kind.as_str(), "permission" | "request_permission")
+                        && !matches!(p.status.as_str(), "finish" | "error")
                 });
             let phase = match s.as_ref() {
                 Some(s) if matches!(s.runtime_constraint, RuntimeConstraint::Failed { .. }) => "failed",
@@ -272,14 +288,23 @@ impl TeamSession {
                 _ if !owned.is_empty() => "assigned",
                 _ => "idle",
             };
+            let tool = latest.and_then(|p| tool_activity::tool_kind(p.tool_meta.as_deref()?));
+            let started = s.as_ref().and_then(|s| s.active_turn_started_at_ms);
+            let current_tool = tool.filter(|(_, closed)| {
+                !closed
+                    && phase == "running"
+                    && latest.is_some_and(|p| p.status == "work" && started.is_some_and(|start| p.at >= start))
+            });
             let mut state = json!({
                 "backend":agent.backend, "phase":phase,
                 "queued":s.as_ref().map_or(0,|s|s.queued_background_count+s.queued_foreground_count),
                 "active_task":s.as_ref().and_then(|s|s.active_task_id.as_ref()),
-                "started_at":s.as_ref().and_then(|s|s.active_turn_started_at_ms),
-                "last_progress_at":latest.map(|p|p.1), "activity":latest.map(|p|&p.2),
+                "started_at":started,
+                "current_tool":current_tool.map(|(kind,_)|kind),
+                "last_tool":tool.map(|(kind,_)|kind),
+                "last_progress_at":latest.map(|p|p.at), "activity":latest.map(|p|&p.kind),
                 "check_since":checking.map(|c| c.since),"retry_at":quota,
-                "checks":checks.iter().map(|c|json!({"state":c.state(),"task_id":c.task_id})).collect::<Vec<_>>(),
+                "checks":checks.iter().map(|c|json!({"state":c.state(),"task_id":c.task_id,"resource":c.resource,"since":c.since,"activity":c.running.then_some(c.activity)})).collect::<Vec<_>>(),
                 "assigned":owned.iter().map(|a|&a.id).collect::<Vec<_>>(),
                 "dependencies":owned.iter().flat_map(|a|a.blocked_by.iter()).filter(|id|!done.contains(*id)).collect::<Vec<_>>(),
                 "locks":locks.iter().filter(|l|l.holder_slot_id==slot).map(|l|&l.resource).collect::<Vec<_>>()
@@ -290,7 +315,7 @@ impl TeamSession {
                 .retain(|_, v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
             result.insert(agent.slot_id, state);
         }
-        result
+        Ok(result)
     }
 
     pub(super) async fn lead_briefing(&self, tasks: &[TeamTask], cold: bool) -> String {

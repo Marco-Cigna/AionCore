@@ -4,7 +4,8 @@ use sqlx::SqlitePool;
 use crate::error::DbError;
 use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow, TeamTurnUsageRow};
 use crate::repository::team::{
-    ActivityCursor, ITeamRepository, PageDirection, TeamTurnUsageQuery, UpdateTaskParams, UpdateTeamParams,
+    ActivityCursor, ITeamRepository, MemberProgress, PageDirection, TeamTurnUsageQuery, UpdateTaskParams,
+    UpdateTeamParams,
 };
 use crate::{LeadRuntimeSwitch, TeamCapacityWindow};
 
@@ -12,11 +13,29 @@ use crate::{LeadRuntimeSwitch, TeamCapacityWindow};
 #[derive(Clone, Debug)]
 pub struct SqliteTeamRepository {
     pool: SqlitePool,
+    metrics_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SqliteTeamRepository {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            metrics_ready: Default::default(),
+        }
+    }
+
+    // Disposable rolling cache, independent of the versioned user-data migrations.
+    async fn ensure_worker_intervals(&self) -> Result<(), DbError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS team_worker_intervals (
+                team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL, phases TEXT NOT NULL,
+                PRIMARY KEY(team_id, ended_at)
+            ) WITHOUT ROWID",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn switched_window(
@@ -1054,9 +1073,242 @@ impl ITeamRepository for SqliteTeamRepository {
         .await?;
         Ok(())
     }
-    async fn member_progress(&self, user: &str, team: &str) -> Result<Vec<(String, i64, String, String)>, DbError> {
+    async fn enable_performance(&self, user: &str, team: &str) -> Result<(), DbError> {
+        if !self.metrics_ready.load(std::sync::atomic::Ordering::Acquire) {
+            self.ensure_worker_intervals().await?;
+            sqlx::Executor::execute(&self.pool, include_str!("sqlite_team/performance.sql")).await?;
+            self.metrics_ready.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if sqlx::query_scalar::<_, i64>(
+            "SELECT at FROM team_metrics_since s JOIN teams t ON t.id=s.team_id WHERE t.id=? AND t.user_id=?",
+        )
+        .bind(team)
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some()
+        {
+            return Ok(());
+        }
+        // Freeze historical estimates once. Any later completion replaces the estimate.
+        let mut tx = self.pool.begin().await?;
+        let first = sqlx::query(
+            "INSERT OR IGNORE INTO team_metrics_since(team_id,at) SELECT id,? FROM teams WHERE id=? AND user_id=?",
+        )
+        .bind(now_ms())
+        .bind(team)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        if first.rows_affected() > 0 {
+            sqlx::query(
+                "INSERT OR IGNORE INTO team_completed_at(team_id,task_id,at,estimated)
+                SELECT t.team_id,t.id,COALESCE(a.finished,t.updated_at),a.finished IS NULL FROM team_tasks t
+                LEFT JOIN (SELECT task_id,MAX(finished_at) finished FROM team_dispatch_attempts
+                    WHERE team_id=? AND outcome='completed' GROUP BY task_id) a ON a.task_id=t.id
+                WHERE t.team_id=? AND t.status='completed'",
+            )
+            .bind(team)
+            .bind(team)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_lead_batch(
+        &self,
+        user: &str,
+        team: &str,
+        turn: &str,
+        ids: &[String],
+        at: i64,
+    ) -> Result<(), DbError> {
+        let ids = serde_json::to_string(ids).map_err(|e| DbError::Init(e.to_string()))?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO team_lead_batches(team_id,message_id,turn_id,started)
+          SELECT m.team_id,m.id,?,? FROM mailbox m JOIN teams t ON t.id=m.team_id
+          WHERE m.team_id=? AND t.user_id=? AND m.id IN (SELECT value FROM json_each(?))
+          AND m.type='message' AND m.to_agent_id=t.lead_agent_id AND m.from_agent_id!=t.lead_agent_id
+          AND EXISTS (SELECT 1 FROM json_each(t.agents) a WHERE json_extract(a.value,'$.slot_id')=m.from_agent_id)",
+        )
+        .bind(turn)
+        .bind(at)
+        .bind(team)
+        .bind(user)
+        .bind(ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn record_lock_wait(
+        &self,
+        user: &str,
+        team: &str,
+        slot: &str,
+        resource: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<(), DbError> {
+        if end <= start {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO team_lock_waits(team_id,slot,resource,started,ended)
+            SELECT id,?,?,?,? FROM teams WHERE id=? AND user_id=?",
+        )
+        .bind(slot)
+        .bind(resource)
+        .bind(start)
+        .bind(end)
+        .bind(team)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn performance_rows(
+        &self,
+        user: &str,
+        team: &str,
+        since: i64,
+        now: i64,
+    ) -> Result<crate::PerformanceRows, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let recording_since = sqlx::query_scalar::<_, i64>(
+            "SELECT at FROM team_metrics_since s JOIN teams t ON t.id=s.team_id WHERE t.id=? AND t.user_id=?",
+        )
+        .bind(team)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if recording_since.is_none() {
+            return Ok(Default::default());
+        }
+        let completed = sqlx::query_as(
+            "SELECT c.task_id,t.created_at,c.at,c.estimated FROM team_completed_at c
+            JOIN team_tasks t ON t.team_id=c.team_id AND t.id=c.task_id
+            WHERE c.team_id=? AND t.status='completed' AND c.at BETWEEN ? AND ?",
+        )
+        .bind(team)
+        .bind(since)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        let assignments = sqlx::query_as(
+            "SELECT assigned_at,started_at FROM team_dispatch_attempts WHERE team_id=? AND assigned_at BETWEEN ? AND ?",
+        )
+        .bind(team)
+        .bind(since)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        let limits=sqlx::query_as("SELECT backend,model,blocked_at,retry_at FROM team_capacity_windows WHERE team_id=? AND blocked_at BETWEEN ? AND ? ORDER BY blocked_at")
+            .bind(team).bind(since).bind(now).fetch_all(&mut *tx).await?;
+        let waits = sqlx::query_as(
+            "SELECT resource,slot,started,ended FROM team_lock_waits WHERE team_id=? AND ended>? AND started<?",
+        )
+        .bind(team)
+        .bind(since)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        // One observation per sender per accepted batch. A reply must go back
+        // to that sender within this exact turn, never a later unrelated turn.
+        let lead = sqlx::query_as(
+            "SELECT MIN(m.created_at),b.started,
+             (SELECT MIN(o.created_at) FROM mailbox o WHERE o.team_id=b.team_id AND o.type='message'
+              AND o.from_agent_id=m.to_agent_id AND o.to_agent_id=m.from_agent_id
+              AND o.created_at BETWEEN b.started AND u.finished_at)
+             FROM team_lead_batches b JOIN mailbox m ON m.team_id=b.team_id AND m.id=b.message_id
+             LEFT JOIN team_turn_usage u ON u.team_id=b.team_id AND u.slot_id=m.to_agent_id AND u.turn_id=b.turn_id
+             WHERE b.team_id=? AND b.started BETWEEN ? AND ? AND m.created_at<=b.started
+             GROUP BY b.turn_id,b.started,m.from_agent_id,m.to_agent_id",
+        )
+        .bind(team)
+        .bind(since)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(crate::PerformanceRows {
+            completed,
+            assignments,
+            limits,
+            lead,
+            waits,
+            recording_since,
+        })
+    }
+
+    async fn record_worker_interval(
+        &self,
+        user: &str,
+        team: &str,
+        start: i64,
+        end: i64,
+        phases: &str,
+    ) -> Result<(), DbError> {
+        self.ensure_worker_intervals().await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO team_worker_intervals(team_id,started_at,ended_at,phases)
+             SELECT id,?,?,? FROM teams WHERE user_id=? AND id=?",
+        )
+        .bind(start)
+        .bind(end)
+        .bind(phases)
+        .bind(user)
+        .bind(team)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM team_worker_intervals WHERE team_id=? AND ended_at<=?
+             AND EXISTS (SELECT 1 FROM teams WHERE user_id=? AND id=?)",
+        )
+        .bind(team)
+        .bind(end - 7 * 86_400_000)
+        .bind(user)
+        .bind(team)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn worker_intervals(&self, user: &str, team: &str, since: i64) -> Result<Vec<(i64, i64, String)>, DbError> {
+        self.ensure_worker_intervals().await?;
         Ok(sqlx::query_as(
-            "SELECT json_extract(a.value,'$.slot_id'),m.created_at,m.type,COALESCE(m.status,'')
+            "SELECT started_at,ended_at,phases FROM team_worker_intervals
+             WHERE team_id=? AND ended_at>? AND EXISTS (SELECT 1 FROM teams WHERE user_id=? AND id=?)
+             ORDER BY ended_at",
+        )
+        .bind(team)
+        .bind(since)
+        .bind(user)
+        .bind(team)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn member_progress(&self, user: &str, team: &str) -> Result<Vec<MemberProgress>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT json_extract(a.value,'$.slot_id') AS slot,m.created_at AS at,m.type AS kind,
+                    COALESCE(m.status,'') AS status,
+                    CASE WHEN m.type='tool_call' AND length(CAST(m.content AS BLOB))<=262144
+                              AND json_valid(m.content) THEN json_array(
+                        substr(json_extract(m.content,'$.name'),1,128),
+                        substr(json_extract(m.content,'$.args.type'),1,64),
+                        substr(json_extract(m.content,'$.args.tool'),1,128),
+                        substr(coalesce(json_extract(m.content,'$.args.command'),
+                                        json_extract(m.content,'$.args.CommandLine')),1,4096),
+                        substr(json_extract(m.content,'$.args.file_path'),-48),
+                        substr(json_extract(m.content,'$.args.Path'),-48),
+                        substr(json_extract(m.content,'$.status'),1,24)
+                    ) END AS tool_meta
              FROM teams t JOIN json_each(t.agents) a
              JOIN conversations c ON c.id=json_extract(a.value,'$.conversation_id') AND c.user_id=t.user_id
              JOIN messages m ON m.id=(SELECT id FROM messages WHERE conversation_id=c.id
@@ -1095,6 +1347,16 @@ impl ITeamRepository for SqliteTeamRepository {
         team: &str,
         window: TeamCapacityWindow<'_>,
     ) -> Result<(), DbError> {
+        self.record_capacity_at(user, team, window, now_ms()).await
+    }
+
+    async fn record_capacity_at(
+        &self,
+        user: &str,
+        team: &str,
+        window: TeamCapacityWindow<'_>,
+        at: i64,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "INSERT INTO team_capacity_windows(team_id,slot_id,backend,model,blocked_at,retry_at,claude_account)
             SELECT id,?,?,?,?,?,? FROM teams WHERE id=? AND user_id=?
@@ -1104,7 +1366,7 @@ impl ITeamRepository for SqliteTeamRepository {
         .bind(window.slot)
         .bind(window.backend)
         .bind(window.model)
-        .bind(now_ms())
+        .bind(at)
         .bind(window.until)
         .bind(window.claude_account)
         .bind(team)

@@ -1227,6 +1227,20 @@ impl IConversationRepository for SqliteConversationRepository {
     }
 
     async fn list_stale_runtime_messages(&self) -> Result<Vec<StaleRuntimeMessageRow>, DbError> {
+        // Rebuildable acceleration only. Keep the migration version compatible
+        // with the desktop updater's previous binary if a rollback is needed.
+        // The equality on position lets SQLite return rows in creation order.
+        tracing::info!("startup: recovering interrupted messages");
+        if let Err(error) = sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_messages_startup_recovery ON messages(position, created_at) \
+             WHERE position = 'left' AND status IN ('work', 'pending') \
+             AND type IN ('text', 'thinking', 'tool_call', 'tool_group')",
+        )
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(%error, "startup: recovery index unavailable, using existing indexes");
+        }
         let rows = sqlx::query(
             "SELECT c.user_id, m.* FROM messages m \
              INNER JOIN conversations c ON c.id = m.conversation_id \

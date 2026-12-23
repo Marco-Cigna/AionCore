@@ -309,6 +309,11 @@ async fn execute_and_finalize(
             m.from_agent_id == "system" && m.summary.as_deref().is_some_and(|s| s.starts_with("task-assignment/"))
         })
         .map(|m| m.id.clone());
+    let lead_ids = if is_lead {
+        unread_message_ids.clone()
+    } else {
+        Vec::new()
+    };
     let receipt_session = ctx.session.clone();
     let callback_emitter = ctx.session.team_event_emitter();
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
@@ -322,10 +327,14 @@ async fn execute_and_finalize(
         let started_task_id = started_task_id.clone();
         let receipt = receipt.clone();
         let receipt_session = receipt_session.clone();
+        let lead_ids = lead_ids.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
             match coordinator.mark_started(&batch, &started.turn_id, started_task_id.as_deref()) {
                 StartCommitResult::Accepted => {
+                    if !lead_ids.is_empty() {
+                        receipt_session.record_lead_start(started.turn_id.clone(), lead_ids, now_ms());
+                    }
                     if let Some(receipt) = receipt
                         && let Err(error) = receipt_session.record_assignment_start(&receipt).await
                     {

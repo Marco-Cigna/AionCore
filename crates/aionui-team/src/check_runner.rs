@@ -80,13 +80,13 @@ pub fn spawn_background_check(
     resource_locks: Arc<TeamResourceLocks>,
     on_complete: CheckCompletionCallback,
 ) -> StartedCheck {
-    spawn_tracked_check(request, resource_locks, || {}, on_complete)
+    spawn_tracked_check(request, resource_locks, |_| {}, on_complete)
 }
 
 pub(crate) fn spawn_tracked_check(
     request: RunCheckRequest,
     resource_locks: Arc<TeamResourceLocks>,
-    on_start: impl FnOnce() + Send + 'static,
+    on_start: impl FnOnce(Option<(i64, i64)>) + Send + 'static,
     on_complete: CheckCompletionCallback,
 ) -> StartedCheck {
     let check_id = generate_id();
@@ -113,7 +113,7 @@ pub(crate) fn spawn_tracked_check(
             None
         };
 
-        on_start();
+        on_start(_lock_guard.as_ref().and_then(|guard| guard.waited));
         let start = Instant::now();
         let cwd = request
             .cwd

@@ -1,4 +1,6 @@
 mod orchestration;
+mod tool_activity;
+pub(crate) mod worker_time;
 use orchestration::Orchestration;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,6 +226,9 @@ impl TeamSession {
         service: Weak<TeamSessionService>,
         prompt_dump: TeamPromptDumpConfig,
     ) -> Result<Self, TeamError> {
+        if let Err(error) = repo.enable_performance(&user_id, &team.id).await {
+            warn!(%error,"team metrics unavailable");
+        }
         // Single emitter shared by mailbox, task board, and the run manager so
         // all team events reuse the same team-scoped subscription/delivery.
         let emitter = Arc::new(TeamEventEmitter::new(
@@ -2136,6 +2141,17 @@ impl TeamSession {
         Ok(())
     }
 
+    pub(crate) fn record_lead_start(&self, turn: String, ids: Vec<String>, at: i64) {
+        let repo = self.repo.clone();
+        let team = self.team.id.clone();
+        let user = self.user_id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = repo.record_lead_batch(&user, &team, &turn, &ids, at).await {
+                warn!(%error,"lead timing skipped");
+            }
+        });
+    }
+
     pub(crate) async fn record_assignment_start(&self, receipt: &str) -> Result<(), TeamError> {
         Ok(self
             .repo
@@ -2291,6 +2307,8 @@ impl TeamSession {
         } else {
             None
         };
+        // All slots affected by this one quota event share the same incident timestamp.
+        let blocked_at = now_ms();
         for agent in self.scheduler.list_agents().await {
             // An identical configured assistant, backend, executable and model
             // share the same routing configuration. Unknown identities stay local.
@@ -2311,7 +2329,7 @@ impl TeamSession {
             self.work_coordinator
                 .restore_quota(&agent.slot_id, target_role_for(agent.role), deadline);
             self.repo
-                .record_capacity_window(
+                .record_capacity_at(
                     &self.user_id,
                     &self.team.id,
                     TeamCapacityWindow {
@@ -2321,6 +2339,7 @@ impl TeamSession {
                         until: deadline,
                         claude_account: account,
                     },
+                    blocked_at,
                 )
                 .await?;
             self.event_loops.notify(&agent.slot_id);
@@ -3727,6 +3746,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn performance_uses_full_history_and_bound_messages() {
+        let team = make_team();
+        let (session, repo) = quota_fixture(team.clone(), &[]).await;
+        let user = session.user_id();
+        let now = now_ms();
+        let tasks = (0..502)
+            .map(|i| aionui_db::models::TeamTaskRow {
+                id: format!("task-{i}"),
+                team_id: "t1".into(),
+                subject: "fixture".into(),
+                description: None,
+                status: "completed".into(),
+                owner: None,
+                blocked_by: "[]".into(),
+                blocks: "[]".into(),
+                metadata: None,
+                kind: Some("test".into()),
+                task_class: None,
+                requires_review: false,
+                exclusive_resource: None,
+                contract: None,
+                result_path: None,
+                created_at: now - 8_000_000,
+                updated_at: if i == 0 { now - 7_200_000 } else { now - 2000 },
+            })
+            .collect::<Vec<_>>();
+        repo.create_plan(user, &tasks).await.unwrap();
+        repo.append_to_blocks(user, "t1", "task-0", "task-1").await.unwrap();
+        for i in 0..151 {
+            let row = TeamTurnUsageRow {
+                id: format!("usage-{i}"),
+                team_id: "t1".into(),
+                slot_id: if i == 0 { "lead-1" } else { "worker-1" }.into(),
+                conversation_id: "c1".into(),
+                turn_id: format!("turn-{i}"),
+                task_id: Some("task-1".into()),
+                work_source: "message".into(),
+                backend: "codex".into(),
+                model: Some("model".into()),
+                status: "completed".into(),
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                thought_tokens: None,
+                context_size: None,
+                context_window: None,
+                cost_usd: None,
+                started_at: now - 10_000,
+                finished_at: now - 4000,
+            };
+            repo.insert_turn_usage(user, &row).await.unwrap();
+        }
+        for (id, from, to, at) in [
+            ("one", "worker-1", "lead-1", now - 12000),
+            ("two", "worker-1", "lead-1", now - 11500),
+            ("later", "lead-1", "worker-1", now - 2000),
+            ("reply", "lead-1", "worker-1", now - 6000),
+        ] {
+            repo.write_message(
+                user,
+                &aionui_db::models::MailboxMessageRow {
+                    id: id.into(),
+                    team_id: "t1".into(),
+                    from_agent_id: from.into(),
+                    to_agent_id: to.into(),
+                    msg_type: "message".into(),
+                    content: "fixture".into(),
+                    summary: None,
+                    files: None,
+                    read: true,
+                    created_at: at,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        repo.record_lead_batch(user, "t1", "turn-0", &["one".into(), "two".into()], now - 10000)
+            .await
+            .unwrap();
+        repo.record_worker_interval(
+            user,
+            "t1",
+            now - 12000,
+            now - 1000,
+            r#"{"slots":{"worker-1":"work"},"tasks":{"task-1":"checks"}}"#,
+        )
+        .await
+        .unwrap();
+        repo.record_lock_wait(user, "t1", "worker-1", "gradle", now - 3000, now - 2000)
+            .await
+            .unwrap();
+        let r = crate::performance::report(repo.as_ref(), user, &team, 1).await.unwrap();
+        assert_eq!(r["completed"], 501);
+        assert_eq!(r["estimated"], 0);
+        assert_eq!(r["harnesses"][0]["time"]["count"], 150);
+        assert_eq!(r["harnesses"][1]["time"]["count"], 1);
+        assert_eq!(r["active"]["mean"].as_f64(), Some(10000.0));
+        assert_eq!(r["pickup"]["count"], 1);
+        assert_eq!(r["pickup"]["mean"].as_f64(), Some(2000.0));
+        assert_eq!(r["response"]["mean"].as_f64(), Some(6000.0));
+        assert_eq!(r["resources"][0]["total"], 1000);
+        assert!(
+            repo.performance_rows("other", "t1", 0, now)
+                .await
+                .unwrap()
+                .completed
+                .is_empty()
+        );
+        for hours in [6, 24, 168] {
+            let r = crate::performance::report(repo.as_ref(), user, &team, hours)
+                .await
+                .unwrap();
+            assert_eq!(r["completed"], 502);
+        }
+        assert!(crate::performance::report(repo.as_ref(), user, &team, 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_time_observes_without_board_and_never_dispatches() {
+        let mut team = make_team();
+        let mut other = team.agents[1].clone();
+        other.slot_id = "other".into();
+        other.name = "other".into();
+        other.conversation_id = "other-conversation".into();
+        team.agents.push(other);
+        let (session, repo) = quota_fixture(team, &[]).await;
+        assert!(session.worker_sample().await.unwrap().is_empty());
+        let task = session
+            .scheduler()
+            .create_task("waiting", None, None, &[])
+            .await
+            .unwrap();
+        let sample = session.worker_sample().await.unwrap();
+        assert_eq!(sample.values().filter(|s| *s == "ready").count(), 1);
+        assert!(!sample.contains_key("lead-1"));
+        assert!(session.scheduler().list_tasks().await.unwrap()[0].owner.is_none());
+        session.set_efficiency_settings(TeamEfficiencySettings {
+            paused: true,
+            ..Default::default()
+        });
+        assert!(session.worker_sample().await.unwrap().is_empty());
+        session.set_efficiency_settings(TeamEfficiencySettings::default());
+        session.orchestration.register_check(
+            "job".into(),
+            "worker-1",
+            Some(task.id),
+            "cargo test",
+            Some("gradle".into()),
+        );
+        assert_eq!(session.worker_sample().await.unwrap()["worker-1"], "resource");
+        session.orchestration.start_check("job");
+        let session = Arc::new(session);
+        let running = session.clone();
+        let handle = tokio::spawn(async move { running.observe_worker_time().await });
+        let rows = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let rows = repo
+                    .worker_intervals(session.user_id(), session.team_id(), 0)
+                    .await
+                    .unwrap();
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        handle.abort();
+        let result = worker_time::summarize(rows, now_ms());
+        assert!(result.by_slot["worker-1"]["checks"] > 0);
+        assert_eq!(result.active_ms, result.observed_ms);
+    }
+
+    #[tokio::test]
     async fn live_progress_groups_events_and_protects_manual_work_and_running_checks() {
         let (session, repo) = quota_fixture(make_team(), &[]).await;
         let task = session
@@ -3746,17 +3941,20 @@ mod tests {
             "worker-1",
             Some(task.id.clone()),
             ".\\gradlew.bat runGameTest",
-            true,
+            Some(" gradle "),
         );
         let queued = session.live_state(&tasks).await;
         assert_eq!(queued["worker-1"]["checks"][0]["state"], "resource");
+        assert_eq!(queued["worker-1"]["checks"][0]["resource"], "gradle");
+        assert!(queued["worker-1"]["checks"][0]["since"].as_i64().unwrap() > 0);
         session.orchestration.start_check("test");
         let testing = session.live_state(&tasks).await;
         assert_eq!(testing["worker-1"]["checks"][0]["state"], "testing");
+        assert_eq!(testing["worker-1"]["checks"][0]["activity"], "minecraft");
         assert_eq!(testing["worker-1"]["checks"][0]["task_id"], task.id);
         session
             .orchestration
-            .register_check("build".into(), "worker-1", None, "cargo build", false);
+            .register_check("build".into(), "worker-1", None, "cargo build", None);
         assert_eq!(
             session.live_state(&tasks).await["worker-1"]["checks"][1]["state"],
             "checking"

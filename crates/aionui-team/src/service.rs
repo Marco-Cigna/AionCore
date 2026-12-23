@@ -559,6 +559,16 @@ impl TeamSessionService {
         team_id: &str,
         limit: i64,
     ) -> Result<Vec<TeamTaskResponse>, TeamError> {
+        self.list_board_tasks(user_id, team_id, limit, false).await
+    }
+
+    pub(crate) async fn list_board_tasks(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        limit: i64,
+        include_open: bool,
+    ) -> Result<Vec<TeamTaskResponse>, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         let clamped = limit.clamp(1, MAX_ACTIVITY_LIMIT);
         let rows = self.repo.list_tasks(user_id, team_id).await?;
@@ -568,8 +578,16 @@ impl TeamSessionService {
             tasks.iter().map(|task| (task.id.as_str(), task.status)).collect();
         let responses: Vec<TeamTaskResponse> = tasks
             .iter()
-            .take(clamped as usize)
-            .map(|task| {
+            .enumerate()
+            .filter(|(i, t)| {
+                *i < clamped as usize
+                    || (include_open
+                        && matches!(
+                            t.status,
+                            crate::types::TaskStatus::InProgress | crate::types::TaskStatus::Pending
+                        ))
+            })
+            .map(|(_, task)| {
                 let mut response = task_to_response(task);
                 response.unresolved_dependencies = Some(
                     task.blocked_by
@@ -935,6 +953,11 @@ impl TeamSessionService {
         Ok(())
     }
 
+    pub(crate) async fn performance(&self, user: &str, id: &str, hours: u32) -> Result<serde_json::Value, TeamError> {
+        let team = self.load_owned_team(user, id).await?;
+        crate::performance::report(self.repo.as_ref(), user, &team, hours).await
+    }
+
     /// Returns per-member and per-task turn usage summaries for a team (Phase 0.3).
     pub async fn get_team_usage(
         &self,
@@ -960,6 +983,13 @@ impl TeamSessionService {
             && let Ok(session) = self.published_session(team_id)
         {
             summary.live_workers = session.live_state(&session.scheduler().list_tasks().await?).await;
+        }
+        if query.slot_id.is_none() && query.task_id.is_none() && query.since_ms.is_none() {
+            let now = now_ms();
+            match self.repo.worker_intervals(user_id, team_id, now - 3_600_000).await {
+                Ok(rows) => summary.worker_time = Some(crate::session::worker_time::summarize(rows, now)),
+                Err(error) => warn!(%team_id, %error, "worker time unavailable"),
+            }
         }
         if query.slot_id.is_none() && query.task_id.is_none() && query.since_ms.is_none() {
             let (assignments, started, total_start_delay_ms, quota_incidents) =
@@ -2195,40 +2225,45 @@ impl TeamSessionService {
 
     fn spawn_slow_monitor(session: Arc<TeamSession>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut notified = HashSet::new();
-            loop {
-                interval.tick().await;
-                session.flush_progress().await;
-                if let Err(error) = session.check_assignment_stalls(&mut notified).await {
-                    warn!(team_id=%session.team_id(), %error,"could not check stalled assignments");
-                }
-                let snapshot = session.work_coordinator().snapshot();
-                let mut expired = false;
-                for slot in &snapshot.slots {
-                    expired |= session.work_coordinator().clear_expired_quota(&slot.slot_id);
-                }
-                let before = session.orchestration.defer_until.len();
-                if before > 0 {
-                    session
-                        .orchestration
-                        .defer_until
-                        .retain(|_, deadline| *deadline > now_ms());
-                }
-                if (expired || before > session.orchestration.defer_until.len())
-                    && let Some(service) = session.service_upgrade()
-                {
-                    let _ = service.try_auto_dispatch_team(session.team_id()).await;
-                }
-                let current = if expired {
-                    session.work_coordinator().snapshot()
-                } else {
-                    snapshot
-                };
-                session.team_run_manager().publish_snapshot_update(&current);
-            }
+            // Both futures are dropped when this session generation is stopped.
+            tokio::join!(session.observe_worker_time(), Self::monitor_assignments(&session));
         })
+    }
+
+    async fn monitor_assignments(session: &TeamSession) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut notified = HashSet::new();
+        loop {
+            interval.tick().await;
+            session.flush_progress().await;
+            if let Err(error) = session.check_assignment_stalls(&mut notified).await {
+                warn!(team_id=%session.team_id(), %error,"could not check stalled assignments");
+            }
+            let snapshot = session.work_coordinator().snapshot();
+            let mut expired = false;
+            for slot in &snapshot.slots {
+                expired |= session.work_coordinator().clear_expired_quota(&slot.slot_id);
+            }
+            let before = session.orchestration.defer_until.len();
+            if before > 0 {
+                session
+                    .orchestration
+                    .defer_until
+                    .retain(|_, deadline| *deadline > now_ms());
+            }
+            if (expired || before > session.orchestration.defer_until.len())
+                && let Some(service) = session.service_upgrade()
+            {
+                let _ = service.try_auto_dispatch_team(session.team_id()).await;
+            }
+            let current = if expired {
+                session.work_coordinator().snapshot()
+            } else {
+                snapshot
+            };
+            session.team_run_manager().publish_snapshot_update(&current);
+        }
     }
 
     fn broadcast_team_created(&self, user_id: &str, team_id: &str, team_name: &str) {
@@ -3958,24 +3993,52 @@ impl TeamSessionService {
                 .clamp(5, 1800),
             exclusive_resource,
         };
-        let check_key = generate_id();
-        let task_id = session
-            .work_coordinator()
-            .slot_snapshot(caller_slot_id)
-            .and_then(|s| s.active_task_id);
-        if verification.is_none() {
-            session.orchestration.register_check(
-                check_key.clone(),
-                caller_slot_id,
-                task_id,
-                &req.command,
-                req.exclusive_resource.as_deref().is_some_and(|s| !s.trim().is_empty()),
-            );
-        }
+        // Detached verification may overlap an unrelated turn. It is visible in
+        // telemetry without reserving a worker for the dispatcher.
+        let check_key = if verification.is_some() {
+            format!("verification/{}", generate_id())
+        } else {
+            generate_id()
+        };
+        let task_id = verify_task_id.clone().or_else(|| {
+            session
+                .work_coordinator()
+                .slot_snapshot(caller_slot_id)
+                .and_then(|s| s.active_task_id)
+        });
+        session.orchestration.register_check(
+            check_key.clone(),
+            caller_slot_id,
+            task_id,
+            &req.command,
+            req.exclusive_resource.as_deref(),
+        );
         let start_session = session_weak.clone();
         let start_key = check_key.clone();
-        let on_start = move || {
+        let wait_repo = self.repo.clone();
+        let wait_slot = caller_slot_id.to_string();
+        let wait_resource = req.exclusive_resource.clone();
+        let on_start = move |waited| {
             if let Some(sess) = start_session.upgrade() {
+                if let (Some((start, end)), Some(resource)) = (waited, wait_resource) {
+                    let team = sess.team_id().to_string();
+                    let user = sess.user_id().to_string();
+                    tokio::spawn(async move {
+                        if let Err(error) = wait_repo
+                            .record_lock_wait(
+                                &user,
+                                &team,
+                                &wait_slot,
+                                &resource.trim().to_ascii_lowercase(),
+                                start,
+                                end,
+                            )
+                            .await
+                        {
+                            warn!(%error,"resource timing skipped");
+                        }
+                    });
+                }
                 sess.orchestration.start_check(&start_key);
             }
         };
@@ -3989,6 +4052,7 @@ impl TeamSessionService {
                     return;
                 };
                 if let Some(check) = verification {
+                    sess.orchestration.verification_checks.remove(&check_key);
                     let id = check.id().to_owned();
                     let outcome = sess.task_board().finish_verification(check, &completion).await;
                     let note = match outcome {

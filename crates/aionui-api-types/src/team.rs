@@ -1126,9 +1126,19 @@ pub struct TeamSchedulingMetrics {
     pub quota_incidents: i64,
 }
 
+/// Milliseconds from the rolling hour of session observations, excluding observation gaps.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamWorkerTime {
+    pub observed_ms: i64,
+    pub active_ms: i64,
+    pub by_slot: std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+}
+
 /// Response for `GET /api/teams/{id}/usage`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamUsageSummaryResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_time: Option<TeamWorkerTime>,
     /// Latest per-slot progress for a running team. No command arguments or output.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub live_workers: std::collections::BTreeMap<String, serde_json::Value>,
