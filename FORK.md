@@ -56,3 +56,14 @@ Needs Rust (rustup reads `rust-toolchain.toml`) and the MSVC C++ Build Tools.
 ```powershell
 cargo build --release -p aionui-app    # -> target\release\aioncore.exe
 ```
+
+## Required at runtime
+
+Every PC that runs this build needs claude-swap (`cswap`). `aioncore` runs `cswap status --json` to
+see which Claude account is active, so Claude teammates paused by a usage limit can resume after you
+switch accounts. Setting up the AionUi fork installs it; to install it yourself:
+
+```powershell
+uv tool install claude-swap
+cswap add    # save the account Claude Code is signed in to
+```
