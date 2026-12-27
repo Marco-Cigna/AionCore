@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use aionui_api_types::WebSocketMessage;
 use aionui_realtime::{
-    ConnectionId, MessageRouter, NoopMessageRouter, WebSocketManager, WsHandlerState, ws_upgrade_handler,
+    ConnectionId, MessageRouter, NoopMessageRouter, PER_CONNECTION_BUFFER, WebSocketManager, WsHandlerState,
+    ws_upgrade_handler,
 };
 use axum::Router;
 use axum::routing::get;
@@ -359,6 +360,73 @@ async fn client_disconnect_removes_from_manager() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(manager.client_count(), 0);
+}
+
+#[tokio::test]
+async fn realtime_ping_only_replies_to_the_requesting_connection() {
+    let (state, manager) = default_state();
+    let addr = start_server(state).await;
+    let (_first_tx, mut first_rx) = connect_with_token(addr, "valid-token").await;
+    let (mut tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    tx.send(send_json(r#"{"name":"realtime.ping","data":{"conn_id":"conn-1"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(read_text(&mut rx).await, json!({"name":"realtime.pong","data":{}}));
+
+    // A sentinel is deterministic even when this machine is slow. No other
+    // connection, including one for the same user, should see the pong.
+    manager.broadcast_all(WebSocketMessage::new("test.barrier", json!({})));
+    assert_eq!(read_text(&mut first_rx).await["name"], "test.barrier");
+}
+
+#[tokio::test]
+async fn saturated_user_queue_sends_retryable_close_without_draining_stale_events() {
+    let (state, manager) = default_state();
+    let addr = start_server(state).await;
+    let (mut tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    tx.send(send_json(r#"{"name":"subscribe-show-open","data":{"id":"ready"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(read_text(&mut rx).await["name"], "show-open-request");
+
+    // On this current-thread runtime the socket writer cannot drain a frame
+    // during the synchronous burst. Reproduce a full per-user stream queue.
+    for seq in 0..=PER_CONNECTION_BUFFER {
+        manager.broadcast_to_user("test-user", WebSocketMessage::new("message.stream", json!({"seq":seq})));
+    }
+    assert_eq!(manager.client_count(), 0);
+    let next = tokio::time::timeout(Duration::from_secs(5), rx.next()).await.unwrap();
+    assert!(matches!(
+        next,
+        Some(Ok(tungstenite::Message::Close(Some(frame)))) if u16::from(frame.code) == 1013
+    ));
+
+    let (mut new_tx, mut new_rx) = connect_with_token(addr, "valid-token").await;
+    new_tx
+        .send(send_json(r#"{"name":"realtime.ping","data":{}}"#))
+        .await
+        .unwrap();
+    assert_eq!(read_text(&mut new_rx).await["name"], "realtime.pong");
+    manager.broadcast_to_user(
+        "test-user",
+        WebSocketMessage::new("message.userCreated", json!({"msg_id":"new"})),
+    );
+    assert_eq!(read_text(&mut new_rx).await["data"]["msg_id"], "new");
+}
+
+#[tokio::test]
+async fn session_revocation_retains_its_error_and_policy_close_behind_queued_events() {
+    let (state, manager) = default_state();
+    let addr = start_server(state).await;
+    let (mut tx, mut rx) = connect_with_token(addr, "valid-token").await;
+    tx.send(send_json(r#"{"name":"subscribe-show-open","data":{"id":"ready"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(read_text(&mut rx).await["name"], "show-open-request");
+    manager.broadcast_to_user("test-user", WebSocketMessage::new("message.stream", json!({})));
+    assert_eq!(manager.disconnect_user("test-user", "session revoked"), 1);
+    assert_realtime_error(&read_text(&mut rx).await, "REALTIME_AUTH_EXPIRED", false);
+    assert_eq!(read_close(&mut rx).await, Some(1008));
 }
 
 #[tokio::test]

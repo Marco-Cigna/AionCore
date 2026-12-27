@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use std::{future::Future, pin::Pin};
 
 use aionui_api_types::WebSocketMessage;
@@ -127,31 +128,41 @@ async fn send_loop(
     mut rx: mpsc::Receiver<WsOutbound>,
     mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
 ) {
-    while let Some(outbound) = rx.recv().await {
-        let msg = match outbound {
-            WsOutbound::Text(text) => Message::Text(text.into()),
-            WsOutbound::Close(code, reason) => Message::Close(Some(CloseFrame {
-                code: code.as_u16(),
-                reason: reason.into(),
-            })),
-            WsOutbound::TextThenClose(text, code, reason) => {
-                if sender.send(Message::Text(text.into())).await.is_err() {
-                    debug!(%conn_id, "send loop: socket write failed, exiting");
-                    break;
-                }
-                Message::Close(Some(CloseFrame {
-                    code: code.as_u16(),
-                    reason: reason.into(),
-                }))
-            }
+    // A full queue cannot accept a close frame. Once its last sender
+    // disappears, discard stale data but honor an explicit terminal frame
+    // (e.g. a revoked session) even if it was queued behind other traffic.
+    let terminal = loop {
+        let text = match rx.recv().await {
+            Some(WsOutbound::Text(_)) if rx.is_closed() => continue,
+            Some(WsOutbound::Text(text)) => text,
+            Some(WsOutbound::Close(code, reason)) => break (None, code, reason),
+            Some(WsOutbound::TextThenClose(text, code, reason)) => break (Some(text), code, reason),
+            None => break (None, WebSocketCloseCode::TryAgainLater, "stream interrupted".into()),
         };
         if !matches!(
-            tokio::time::timeout(crate::types::HEARTBEAT_TIMEOUT, sender.send(msg)).await,
+            tokio::time::timeout(Duration::from_secs(5), sender.send(Message::Text(text.into()))).await,
             Ok(Ok(()))
         ) {
             debug!(%conn_id, "send loop: socket write failed, exiting");
-            break;
+            return;
         }
+    };
+
+    // Bound the entire close handshake, including the optional error message.
+    let (error, code, reason) = terminal;
+    let close = async {
+        if let Some(text) = error {
+            sender.send(Message::Text(text.into())).await?;
+        }
+        sender
+            .send(Message::Close(Some(CloseFrame {
+                code: code.as_u16(),
+                reason: reason.into(),
+            })))
+            .await
+    };
+    if !matches!(tokio::time::timeout(Duration::from_secs(2), close).await, Ok(Ok(()))) {
+        debug!(%conn_id, "send loop: close frame could not be delivered");
     }
 }
 
@@ -208,6 +219,13 @@ fn handle_text_message(conn_id: ConnectionId, user_id: &str, text: &str, state: 
     }
 
     match msg.name.as_str() {
+        "realtime.ping" => {
+            // Browsers cannot send protocol-level ping frames. Exercise the
+            // same per-connection queue as live chat without reflecting input.
+            state
+                .manager
+                .send_to_or_disconnect(conn_id, WebSocketMessage::new("realtime.pong", json!({})));
+        }
         "pong" => {
             state.manager.update_last_ping(conn_id);
         }

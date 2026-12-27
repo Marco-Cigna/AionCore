@@ -307,6 +307,8 @@ impl StreamRelay {
         let mut pending_send_error: Option<AgentSendError> = None;
         let mut attempt = TurnAttemptSummary::default();
         let mut delivery_gap = false;
+        let mut last_gap_notice: Option<tokio::time::Instant> = None;
+        let mut skipped = 0_u64;
 
         loop {
             let recv_result = if send_error_done {
@@ -832,14 +834,23 @@ impl StreamRelay {
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     delivery_gap = true;
                     attempt.saw_tool_or_side_effect = true;
+                    // The desktop already reconciles again on turn completion.
+                    // Thousands of identical wakeups can crowd the actual reply
+                    // out of the connection queue and trigger as many reads.
+                    skipped = skipped.saturating_add(n);
+                    if last_gap_notice.is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(1)) {
+                        continue;
+                    }
+                    last_gap_notice = Some(tokio::time::Instant::now());
+                    let missed = std::mem::take(&mut skipped);
                     self.broadcaster.broadcast(WebSocketMessage::new(
                         "conversation.deliveryGap",
                         json!({
                             "user_id": self.user_id, "conversation_id": self.conversation_id,
-                            "turn_id": self.turn_id, "skipped": n
+                            "turn_id": self.turn_id, "skipped": missed
                         }),
                     ));
-                    warn!(lagged = n, "Stream relay lagged, requesting state reconciliation");
+                    warn!(lagged = missed, "Stream relay lagged, requesting state reconciliation");
                 }
             }
         }
@@ -1514,6 +1525,35 @@ mod tests {
             gap.data,
             json!({"user_id":"owner","conversation_id":"c","turn_id":"turn","skipped":1})
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lagged_burst_coalesces_recovery_without_masking_later_loss_or_the_terminal_error() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut events = bus.subscribe();
+        let relay = StreamRelay::new("c".into(), "m".into(), "turn".into(), "owner".into(), repo, bus);
+        let (tx, rx) = broadcast::channel(1);
+        let mut run = Box::pin(relay.consume(rx));
+        // Overflow a separate time on each poll, including a second burst
+        // after the recovery window. No wall-clock sleeps or network needed.
+        for i in 0..21 {
+            if i == 20 {
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            }
+            tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+            tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+            assert!(futures_util::poll!(&mut run).is_pending());
+        }
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let outcome = run.await;
+        let gaps: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.name == "conversation.deliveryGap")
+            .collect();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[1].data["skipped"], 20);
+        assert_eq!(outcome.terminal.code(), Some(AgentErrorCode::AionuiInternalError));
+        assert!(!outcome.attempt.safe_to_auto_replay());
     }
 
     #[tokio::test]

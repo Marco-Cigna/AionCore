@@ -212,6 +212,22 @@ impl ConversationRuntimeStateService {
         }
     }
 
+    /// A rejected mid-turn send can race the local relay finishing that turn.
+    /// Stop waiting as soon as the original claim changes, even if another
+    /// caller has already started a different turn.
+    pub(crate) async fn wait_for_turn_release(&self, conversation_id: &str, turn_id: &str) {
+        loop {
+            let notified = self.release_notify.notified();
+            if self.active_turn_id_for(conversation_id).as_deref() != Some(turn_id)
+                || self.lifecycle_for(conversation_id) != RuntimeLifecycleState::Active
+                || self.is_restarting(conversation_id)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn mark_deleting(&self, conversation_id: &str) -> bool {
         match self.state.lock() {
             Ok(mut state) => {

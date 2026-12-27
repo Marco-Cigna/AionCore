@@ -68,6 +68,7 @@ use std::sync::RwLock;
 
 pub(crate) const MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN: usize = 4;
 const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const MIDTURN_RELEASE_GRACE: Duration = Duration::from_millis(500);
 const LEGACY_CONVERSATION_ARCHIVED_MESSAGE: &str =
     "This historical conversation can no longer be continued. Please start a new conversation.";
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
@@ -3827,22 +3828,17 @@ impl ConversationService {
                     route = "new_turn",
                     active_turn_id = %active_turn_id,
                     msg_id = %user_msg_id,
-                    "mid-turn delivery rejected (turn ended); opening a new turn"
+                    "mid-turn delivery rejected (turn ended), checking for a new turn"
                 );
-                if persisted {
-                    // The message now opens its own turn — it is no longer
-                    // waiting on a mid-turn receipt.
-                    apply_message_receipt(
-                        &self.conversation_repo,
-                        &self.broadcaster,
-                        user_id,
-                        conversation_id,
-                        &user_msg_id,
-                        MIDTURN_STATUS_RECEIVED,
-                        false,
-                    )
-                    .await;
-                }
+                // Only a definitive rejection reaches this branch. Leave the
+                // row pending during local teardown. The ordinary claim below
+                // arbitrates even on timeout, without retrying the steer.
+                let _ = tokio::time::timeout(
+                    MIDTURN_RELEASE_GRACE,
+                    self.runtime_state
+                        .wait_for_turn_release(conversation_id, &active_turn_id),
+                )
+                .await;
                 Ok(MidturnOutcome::TurnEnded {
                     user_msg_id: persisted.then_some(user_msg_id),
                 })
@@ -4013,12 +4009,33 @@ impl ConversationService {
             }
         }
 
+        let settle_fallback = async |status: &str| {
+            if let Some(msg_id) = fallback_user_msg.as_deref() {
+                apply_message_receipt(
+                    &self.conversation_repo,
+                    &self.broadcaster,
+                    user_id,
+                    conversation_id,
+                    msg_id,
+                    status,
+                    false,
+                )
+                .await;
+            }
+        };
+
         // Open a NEW turn: mint the id only on this branch. The mid-turn
         // delivery path above instead reuses the running turn's id — a
         // phantom turn id minted outside an actual claim must never exist.
         let (turn_id, turn_claim) = {
             let turn_id = Self::mint_turn_id();
-            let turn_claim = self.runtime_state.try_claim_turn(conversation_id, &turn_id)?;
+            let turn_claim = match self.runtime_state.try_claim_turn(conversation_id, &turn_id) {
+                Ok(claim) => claim,
+                Err(err) => {
+                    settle_fallback("error").await;
+                    return Err(err);
+                }
+            };
             (turn_id, turn_claim)
         };
 
@@ -4029,7 +4046,7 @@ impl ConversationService {
         // A mid-turn TurnEnded fallback already persisted + broadcast the
         // message — reuse its id instead of writing a duplicate row.
         let was_fallback = fallback_user_msg.is_some();
-        let user_msg_id = fallback_user_msg.unwrap_or_else(Self::mint_msg_id);
+        let user_msg_id = fallback_user_msg.clone().unwrap_or_else(Self::mint_msg_id);
         let user_msg = aionui_db::models::MessageRow {
             id: user_msg_id.clone(),
             conversation_id: conversation_id.to_owned(),
@@ -4046,15 +4063,19 @@ impl ConversationService {
             .runtime_persistence()
             .allows(conversation_id, RuntimeWriteKind::UserMessage)
         {
+            settle_fallback("error").await;
             let mut turn_claim = turn_claim;
             let was_deleting = turn_claim.release();
             self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting)
                 .await;
+            if was_fallback {
+                return Err(ConversationError::Busy {
+                    reason: format!("conversation {conversation_id} is cancelling"),
+                });
+            }
             return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
         }
-        // The TurnEnded fallback already persisted + broadcast this message
-        // (with the statusChanged flip) — doing it again would duplicate the
-        // row and the live-view bubble.
+        // The fallback already persisted and broadcast a pending user message.
         if !was_fallback {
             if let Err(e) = self.conversation_repo.insert_message(user_id, &user_msg).await {
                 warn!(msg_id = %user_msg_id, error = %ErrorChain(&e), "Failed to insert user message");
@@ -4089,6 +4110,7 @@ impl ConversationService {
                 );
                 let top_level_code = err.error_code();
                 let send_error = AgentSendError::from_agent_error(err.to_agent_error());
+                settle_fallback("error").await;
                 self.persist_and_broadcast_send_failure_tip(
                     user_id,
                     conversation_id,
@@ -4101,6 +4123,9 @@ impl ConversationService {
                 let was_deleting = turn_claim.release();
                 self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting)
                     .await;
+                if was_fallback {
+                    return Err(err);
+                }
                 return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
             }
         };
@@ -4108,6 +4133,9 @@ impl ConversationService {
         self.ensure_session_skill_view(&build_opts.context).await;
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
 
+        // Only acknowledge the pending row after acquiring a fresh claim
+        // and successfully preparing its turn.
+        settle_fallback(MIDTURN_STATUS_RECEIVED).await;
         let user_msg_id_ret = user_msg_id.clone();
         ConversationTurnOrchestrator::new(self.clone(), Arc::clone(task_manager)).spawn_user_turn(TurnStartInput {
             user_id: user_id.to_owned(),

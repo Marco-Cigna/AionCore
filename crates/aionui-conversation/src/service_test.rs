@@ -4227,6 +4227,163 @@ async fn midturn_steer_rejection_turn_ended_falls_back_to_a_new_turn() {
     wait_for_turn_released(&svc, &conv.id).await;
 }
 
+fn rejecting_midturn_manager(conversation_id: &str) -> Arc<dyn IWorkerTaskManager> {
+    let agent = Arc::new(MidturnMockAgent::new(conversation_id));
+    *agent.scripted_error.lock().unwrap() = Some(AgentSendError::from_agent_error(AgentError::bad_gateway(
+        "backend transport error: no active turn to steer",
+    )));
+    let manager = Arc::new(MockTaskManager::new());
+    manager.insert_agent(conversation_id, AgentInstance::Mock(agent));
+    manager
+}
+
+#[tokio::test(start_paused = true)]
+async fn midturn_fallback_acknowledges_only_after_the_old_turn_releases() {
+    let (svc, broadcaster, repo, _) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let old = svc.runtime_state().try_claim_turn(&conv.id, "turn_old").unwrap();
+    let manager = rejecting_midturn_manager(&conv.id);
+    let send = svc.send_message("user_1", &conv.id, make_send_req(), &manager);
+    tokio::pin!(send);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut send)
+            .await
+            .is_err()
+    );
+    let events = broadcaster.take_events();
+    let created = events.iter().find(|e| e.name == "message.userCreated").unwrap();
+    assert_eq!(created.data["status"], "pending");
+    assert!(!events.iter().any(|e| e.name == "message.statusChanged"));
+    assert_eq!(repo.messages.lock().unwrap()[0].status.as_deref(), Some("pending"));
+    drop(old);
+    let response = send.await.expect("a released turn permits one new claim");
+    assert!(!response.delivered_midturn);
+    assert_ne!(response.turn_id, "turn_old");
+    assert_eq!(created.data["msg_id"], response.msg_id);
+    let events = broadcaster.take_events();
+    assert!(!events.iter().any(|e| e.name == "message.userCreated"));
+    let receipts: Vec<_> = events.iter().filter(|e| e.name == "message.statusChanged").collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].data["msg_id"], response.msg_id);
+    assert_eq!(receipts[0].data["status"], "finish");
+    wait_for_turn_released(&svc, &conv.id).await;
+}
+
+#[tokio::test]
+async fn midturn_fallback_still_busy_marks_the_single_persisted_message_failed() {
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let repo = Arc::new(aionui_db::SqliteConversationRepository::new(db.pool().clone()));
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster.clone(),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        Arc::new(MockTaskManager::new()),
+        repo,
+        Arc::new(StubAgentMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let _old = svc.runtime_state().try_claim_turn(&conv.id, "turn_old").unwrap();
+    let manager = rejecting_midturn_manager(&conv.id);
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        svc.send_message("user_1", &conv.id, make_send_req(), &manager),
+    )
+    .await
+    .expect("the wait must be bounded")
+    .expect_err("the old turn still holds the claim");
+    assert!(matches!(err, ConversationError::Busy { .. }));
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some("turn_old")
+    );
+    let events = broadcaster.take_events();
+    let created: Vec<_> = events.iter().filter(|e| e.name == "message.userCreated").collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].data["status"], "pending");
+    let id = created[0].data["msg_id"].as_str().unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT msg_id, status FROM messages WHERE conversation_id = ?")
+        .bind(&conv.id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(id.to_owned(), "error".to_owned())]);
+    let receipts: Vec<_> = events.iter().filter(|e| e.name == "message.statusChanged").collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].data["user_id"], "user_1");
+    assert_eq!(receipts[0].data["conversation_id"], conv.id);
+    assert_eq!(receipts[0].data["msg_id"], id);
+    assert_eq!(receipts[0].data["status"], "error");
+}
+
+#[tokio::test(start_paused = true)]
+async fn midturn_fallback_setup_failure_keeps_the_original_row_undelivered() {
+    let (svc, broadcaster, repo, _) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let missing = std::env::temp_dir().join(format!("missing-{}", ConversationService::mint_msg_id()));
+    repo.update(
+        "user_1",
+        &conv.id,
+        &ConversationRowUpdate {
+            extra: Some(json!({ "workspace": missing }).to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let old = svc.runtime_state().try_claim_turn(&conv.id, "turn_old").unwrap();
+    let manager = rejecting_midturn_manager(&conv.id);
+    let send = svc.send_message("user_1", &conv.id, make_send_req(), &manager);
+    tokio::pin!(send);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut send)
+            .await
+            .is_err()
+    );
+    drop(old);
+    let err = send.await.expect_err("turn setup failed");
+    assert_eq!(err.error_code(), "WORKSPACE_PATH_RUNTIME_UNAVAILABLE");
+    assert!(!svc.runtime_state().is_claimed(&conv.id));
+    let rows = repo.messages.lock().unwrap();
+    let user = rows.iter().find(|r| r.position.as_deref() == Some("right")).unwrap();
+    assert_eq!(user.status.as_deref(), Some("error"));
+    let events = broadcaster.take_events();
+    let statuses: Vec<_> = events.iter().filter(|e| e.name == "message.statusChanged").collect();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].data["status"], "error");
+}
+
+#[tokio::test(start_paused = true)]
+async fn midturn_fallback_does_not_wait_for_or_steal_a_different_turn() {
+    let (svc, _, repo, _) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let old = svc.runtime_state().try_claim_turn(&conv.id, "turn_old").unwrap();
+    let manager = rejecting_midturn_manager(&conv.id);
+    let send = svc.send_message("user_1", &conv.id, make_send_req(), &manager);
+    tokio::pin!(send);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut send)
+            .await
+            .is_err()
+    );
+    drop(old);
+    let _next = svc.runtime_state().try_claim_turn(&conv.id, "turn_other").unwrap();
+    let err = tokio::time::timeout(Duration::from_millis(10), send)
+        .await
+        .expect("a different turn must immediately end the wait")
+        .unwrap_err();
+    assert!(matches!(err, ConversationError::Busy { .. }));
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some("turn_other")
+    );
+    let rows = repo.messages.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status.as_deref(), Some("error"));
+}
+
 /// §4.6 (review fix): a turn blocked on a pending permission confirmation
 /// must NOT be steered into, even for a supporting backend — the mid-turn
 /// branch falls through to the claim, restoring the exact pre-B5 409 at the
