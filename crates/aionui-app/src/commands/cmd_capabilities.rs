@@ -28,6 +28,7 @@ fn data() -> Value {
         "contract": "agent-facing-aioncore-cli",
         "stability": "stable",
         "entrypoint": "aioncore capabilities",
+        "team_check_update_lock": cfg!(windows),
         "purpose": "Top-level index for agent-facing AionCore CLI domains.",
         "output": {
             "stdout": "JSON envelope",
