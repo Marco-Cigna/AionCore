@@ -1,6 +1,8 @@
 mod describe_support;
 mod response_builder;
 pub(crate) mod spawn_support;
+#[cfg(windows)]
+mod update_guard;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -3959,6 +3961,9 @@ impl TeamSessionService {
         tail_lines: Option<usize>,
     ) -> Result<serde_json::Value, TeamError> {
         let session = self.published_session(team_id)?;
+        // Protect queued checks too, before changing any verification state.
+        #[cfg(windows)]
+        let update_guard = update_guard::acquire()?;
         let locks = Arc::clone(session.resource_locks());
         let session_weak = Arc::downgrade(&session);
         let slot_for_cb = caller_slot_id.to_owned();
@@ -4126,6 +4131,8 @@ impl TeamSessionService {
                 }
             })
         });
+        #[cfg(windows)]
+        let on_complete = update_guard::protect_completion(update_guard, on_complete);
         let started = crate::check_runner::spawn_tracked_check(req, locks, on_start, on_complete);
         Ok(serde_json::json!({
             "status": "running",
