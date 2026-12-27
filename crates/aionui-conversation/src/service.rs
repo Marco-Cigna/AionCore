@@ -719,7 +719,10 @@ impl ConversationService {
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
         };
-        let rx = agent.subscribe();
+        let rx = match agent {
+            AgentInstance::Session(task) => task.subscribe_background().into(),
+            _ => agent.subscribe().into(),
+        };
         let join = tokio::spawn(watcher.run(rx));
         map.insert(
             conversation_id.to_owned(),

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use aionui_ai_agent::protocol::events::{ErrorEventData, TipType, TipsEventData};
 use aionui_ai_agent::{AgentSendError, AgentStreamEvent, protocol::events::ThinkingEventData};
 
+use crate::background_stream::BackgroundTurn;
 use crate::response_middleware::{ISkillLoadService, MessageMiddleware, MiddlewareResult};
 use crate::skill_resolver::{LoadedAgentSkill, SkillResolver};
 use aionui_api_types::{AgentErrorCode, WebSocketMessage};
@@ -20,6 +21,11 @@ use serde_json::json;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
+
+enum RelaySource<'a> {
+    User(broadcast::Receiver<AgentStreamEvent>),
+    Background(Box<BackgroundTurn<'a>>),
+}
 
 /// Number of text chunks to accumulate before flushing to the database.
 const FLUSH_INTERVAL: u32 = 20;
@@ -260,7 +266,15 @@ impl StreamRelay {
         )
     )]
     pub async fn consume(self, rx: broadcast::Receiver<AgentStreamEvent>) -> RelayOutcome {
-        self.consume_inner(rx, None).await
+        self.consume_inner(RelaySource::User(rx), None).await
+    }
+
+    #[tracing::instrument(
+        skip_all,
+        fields(conversation_id = %self.conversation_id, msg_id = %self.msg_id, turn_id = %self.turn_id)
+    )]
+    pub(crate) async fn consume_background(self, turn: BackgroundTurn<'_>) -> RelayOutcome {
+        self.consume_inner(RelaySource::Background(Box::new(turn)), None).await
     }
 
     /// Run the relay loop while also accepting a typed send failure from the
@@ -278,12 +292,12 @@ impl StreamRelay {
         rx: broadcast::Receiver<AgentStreamEvent>,
         send_error_rx: oneshot::Receiver<AgentSendError>,
     ) -> RelayOutcome {
-        self.consume_inner(rx, Some(send_error_rx)).await
+        self.consume_inner(RelaySource::User(rx), Some(send_error_rx)).await
     }
 
     async fn consume_inner(
         self,
-        mut rx: broadcast::Receiver<AgentStreamEvent>,
+        mut source: RelaySource<'_>,
         mut send_error_rx: Option<oneshot::Receiver<AgentSendError>>,
     ) -> RelayOutcome {
         let started_at = now_ms();
@@ -311,44 +325,48 @@ impl StreamRelay {
         let mut skipped = 0_u64;
 
         loop {
-            let recv_result = if send_error_done {
-                if let Some(send_error) = pending_send_error.take() {
-                    match rx.try_recv() {
-                        Ok(event) => {
-                            if !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
-                                pending_send_error = Some(send_error);
-                            } else {
-                                debug!("Runtime terminal event won race with fallback send error");
+            let recv_result = match &mut source {
+                RelaySource::Background(turn) => turn.recv(&self.turn_id).await,
+                RelaySource::User(rx) if send_error_done => {
+                    if let Some(send_error) = pending_send_error.take() {
+                        match rx.try_recv() {
+                            Ok(event) => {
+                                if !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
+                                    pending_send_error = Some(send_error);
+                                } else {
+                                    debug!("Runtime terminal event won race with fallback send error");
+                                }
+                                Ok(event)
                             }
-                            Ok(event)
+                            Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => {
+                                warn!(
+                                    code = ?send_error.code(),
+                                    ownership = ?send_error.ownership(),
+                                    "Injecting stream error for failed agent send"
+                                );
+                                Ok(AgentStreamEvent::Error(send_error.into_stream_error()))
+                            }
+                            Err(TryRecvError::Lagged(n)) => {
+                                pending_send_error = Some(send_error);
+                                Err(broadcast::error::RecvError::Lagged(n))
+                            }
                         }
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => {
-                            warn!(
-                                code = ?send_error.code(),
-                                ownership = ?send_error.ownership(),
-                                "Injecting stream error for failed agent send"
-                            );
-                            Ok(AgentStreamEvent::Error(send_error.into_stream_error()))
-                        }
-                        Err(TryRecvError::Lagged(n)) => {
-                            pending_send_error = Some(send_error);
-                            Err(broadcast::error::RecvError::Lagged(n))
-                        }
+                    } else {
+                        rx.recv().await
                     }
-                } else {
-                    rx.recv().await
                 }
-            } else {
-                tokio::select! {
-                    recv = rx.recv() => recv,
-                    send_error = send_error_rx.as_mut().expect("send_error_rx exists while pending") => {
-                        send_error_done = true;
-                        match send_error {
-                            Ok(send_error) => {
-                                pending_send_error = Some(send_error);
-                                continue;
+                RelaySource::User(rx) => {
+                    tokio::select! {
+                        recv = rx.recv() => recv,
+                        send_error = send_error_rx.as_mut().expect("send_error_rx exists while pending") => {
+                            send_error_done = true;
+                            match send_error {
+                                Ok(send_error) => {
+                                    pending_send_error = Some(send_error);
+                                    continue;
+                                }
+                                Err(_) => continue,
                             }
-                            Err(_) => continue,
                         }
                     }
                 }

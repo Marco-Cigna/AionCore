@@ -12,21 +12,22 @@
 //!   between turns. Un-persisted settles left the stored row `running` forever,
 //!   so the View Steps spinner never stopped after a reload.
 //!
-//! One watcher per live Session instance closes both gaps. It subscribes to the
-//! instance's broadcast channel permanently and acts ONLY while no user turn is
-//! active (the per-turn relay owns everything else):
+//! Each live Session has one persistent watcher. The producer routes events
+//! by ownership at publication time, so a slow watcher can finish saving a
+//! previous reply even after a foreground turn starts. While the foreground
+//! relay owns delivery, the watcher receives only bookkeeping events.
 //!
 //! - `WorkflowProgress` → forwarded + persisted inline (a card refresh is not a
 //!   turn).
 //! - Turn content (text / thinking / tool calls / permissions…) → an **orphan
-//!   turn**: a standard [`StreamRelay`] with freshly minted msg/turn ids, fed
-//!   until the unprompted turn's own Finish. Full parity — segments,
-//!   persistence, `turn.completed` — because it IS the normal relay.
+//!   turn**: a standard [`StreamRelay`] with freshly minted msg/turn ids
+//!   reads the watcher's subscription directly up to the terminal event.
 
 use std::sync::Arc;
 
 use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
 use aionui_ai_agent::protocol::events::{AgentStreamEvent, WorkflowProgressData};
+use aionui_ai_agent::session_agent::{BackgroundFrame, BackgroundSubscription};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case};
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
@@ -41,7 +42,7 @@ use crate::stream_persistence::StreamPersistenceAdapter;
 use crate::stream_relay::StreamRelay;
 
 /// An orphan turn with NO frame for this long is presumed abandoned (a stray
-/// content frame with no terminal); the feeder closes and the relay finalizes
+/// content frame with no terminal); the relay stops reading and finalizes
 /// with what it has, so the watcher can never be wedged forever.
 const ORPHAN_TURN_IDLE_MS: u64 = 180_000;
 
@@ -74,6 +75,32 @@ pub(crate) struct BackgroundStreamWatcher {
     /// Expiry for a pending `MessageLifecycle{Started}` (see
     /// [`PENDING_STARTED_TTL`]); injectable so tests can use a short bound.
     pub pending_started_ttl: std::time::Duration,
+}
+
+pub(crate) enum WatcherSource {
+    Session(BackgroundSubscription),
+    Observer(broadcast::Receiver<AgentStreamEvent>),
+}
+
+impl From<BackgroundSubscription> for WatcherSource {
+    fn from(rx: BackgroundSubscription) -> Self {
+        Self::Session(rx)
+    }
+}
+
+impl From<broadcast::Receiver<AgentStreamEvent>> for WatcherSource {
+    fn from(rx: broadcast::Receiver<AgentStreamEvent>) -> Self {
+        Self::Observer(rx)
+    }
+}
+
+impl WatcherSource {
+    async fn recv(&mut self) -> Result<BackgroundFrame, broadcast::error::RecvError> {
+        match self {
+            Self::Session(rx) => rx.recv().await,
+            Self::Observer(rx) => rx.recv().await.map(BackgroundFrame::Event),
+        }
+    }
 }
 
 impl BackgroundStreamWatcher {
@@ -127,7 +154,7 @@ impl BackgroundStreamWatcher {
         }
     }
 
-    pub async fn run(self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
+    pub async fn run(self, mut rx: WatcherSource) {
         info!(
             conversation_id = %self.conversation_id,
             "background stream watcher started"
@@ -140,8 +167,10 @@ impl BackgroundStreamWatcher {
         // lost must not claim an unrelated later turn (see PENDING_STARTED_TTL).
         let mut pending_user_msg: Option<(String, std::time::Instant)> = None;
         loop {
-            let ev = match rx.recv().await {
-                Ok(ev) => ev,
+            let (ev, observe_only) = match rx.recv().await {
+                Ok(BackgroundFrame::Event(ev)) => (ev, false),
+                Ok(BackgroundFrame::Observe(ev)) => (ev, true),
+                Ok(BackgroundFrame::Takeover) => continue,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(
                         conversation_id = %self.conversation_id,
@@ -256,11 +285,14 @@ impl BackgroundStreamWatcher {
             }
             // Title-only watchers (ACP manager instances) stop here: orphan
             // turns and card refreshes are Session-instance semantics.
-            if self.title_only {
+            if self.title_only || observe_only {
                 continue;
             }
-            // While a user turn is active its own relay owns the stream.
-            if self.runtime_state.active_turn_id_for(&self.conversation_id).is_some() {
+            // Native session frames are routed at publication. A later
+            // foreground claim cannot invalidate earlier queued output.
+            if matches!(rx, WatcherSource::Observer(_))
+                && self.runtime_state.active_turn_id_for(&self.conversation_id).is_some()
+            {
                 continue;
             }
             match &ev {
@@ -291,7 +323,7 @@ impl BackgroundStreamWatcher {
                             None
                         }
                     });
-                    self.run_orphan_turn(ev.clone(), &mut rx, serving_client_msg_id).await;
+                    self.run_orphan_turn(ev, &mut rx, serving_client_msg_id).await;
                 }
                 // Start/Finish strays, usage (the pump broadcasts usage itself),
                 // internal signals — nothing to deliver.
@@ -414,7 +446,7 @@ impl BackgroundStreamWatcher {
     async fn run_orphan_turn(
         &self,
         first: AgentStreamEvent,
-        rx: &mut broadcast::Receiver<AgentStreamEvent>,
+        rx: &mut WatcherSource,
         serving_client_msg_id: Option<String>,
     ) {
         let msg_id = ConversationService::mint_msg_id();
@@ -449,63 +481,64 @@ impl BackgroundStreamWatcher {
         .with_runtime_state(Arc::clone(&self.runtime_state))
         .with_persistence(self.persistence.clone());
 
-        let (feed_tx, feed_rx) = broadcast::channel::<AgentStreamEvent>(256);
-        let mut relay_task = tokio::spawn(relay.consume(feed_rx));
-        let _ = feed_tx.send(first);
+        // Borrow the watcher cursor until the terminal event. Forwarding to
+        // a second broadcast queue both lost bursts during database writes
+        // and could read past Finish into the following turn.
+        let outcome = relay
+            .consume_background(BackgroundTurn {
+                watcher: self,
+                rx,
+                first: Some(first),
+            })
+            .await;
+        info!(
+            conversation_id = %self.conversation_id,
+            turn_id = %turn_id,
+            terminal = ?outcome.terminal,
+            "background stream: CLI-initiated turn finished"
+        );
+    }
+}
 
-        let idle = std::time::Duration::from_millis(ORPHAN_TURN_IDLE_MS);
-        let outcome = loop {
-            tokio::select! {
-                joined = &mut relay_task => break joined,
-                next = tokio::time::timeout(idle, rx.recv()) => match next {
-                    Ok(Ok(ev)) => {
-                        self.observe_model(&ev).await;
-                        // A user turn starting mid-orphan-turn takes the stream
-                        // over; stop feeding so two relays never double-process.
-                        // Our OWN claim (an agent turn serving a user message)
-                        // must not trip this — only a FOREIGN turn id counts.
-                        if self
-                            .runtime_state
-                            .active_turn_id_for(&self.conversation_id)
-                            .is_some_and(|active| active != turn_id)
-                        {
-                            warn!(
-                                conversation_id = %self.conversation_id,
-                                turn_id = %turn_id,
-                                "background stream: user turn started mid CLI-initiated turn; closing orphan feed"
-                            );
-                            drop(feed_tx);
-                            break relay_task.await;
-                        }
-                        let _ = feed_tx.send(ev);
-                    }
-                    // Source closed (instance torn down) or idle too long: close
-                    // the feed so the relay finalizes with what it has.
-                    Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
-                        drop(feed_tx);
-                        break relay_task.await;
-                    }
-                    Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
-                        warn!(lagged = n, "background stream: orphan turn feed lagged");
-                        continue;
-                    }
-                },
-            }
-        };
-        match outcome {
-            Ok(outcome) => info!(
-                conversation_id = %self.conversation_id,
-                turn_id = %turn_id,
-                terminal = ?outcome.terminal,
-                "background stream: CLI-initiated turn finished"
-            ),
-            Err(e) => warn!(
-                conversation_id = %self.conversation_id,
-                turn_id = %turn_id,
-                error = %e,
-                "background stream: orphan relay task failed"
-            ),
+pub(crate) struct BackgroundTurn<'a> {
+    watcher: &'a BackgroundStreamWatcher,
+    rx: &'a mut WatcherSource,
+    first: Option<AgentStreamEvent>,
+}
+
+impl BackgroundTurn<'_> {
+    pub(crate) async fn recv(&mut self, turn_id: &str) -> Result<AgentStreamEvent, broadcast::error::RecvError> {
+        if let Some(first) = self.first.take() {
+            return Ok(first);
         }
+        let idle = std::time::Duration::from_millis(ORPHAN_TURN_IDLE_MS);
+        // Pass genuine lag to StreamRelay so its incomplete-reply safeguards
+        // also cover the source cursor. Only the receive is subject to idle.
+        let frame = tokio::time::timeout(idle, self.rx.recv())
+            .await
+            .map_err(|_| broadcast::error::RecvError::Closed)??;
+        let BackgroundFrame::Event(ev) = frame else {
+            // Takeover is enqueued before any foreground observations.
+            return Err(broadcast::error::RecvError::Closed);
+        };
+        self.watcher.observe_model(&ev).await;
+        // A serving turn can own a claim itself. Only a different turn takes
+        // over. It already has its own subscription to the session.
+        if matches!(self.rx, WatcherSource::Observer(_))
+            && self
+                .watcher
+                .runtime_state
+                .active_turn_id_for(&self.watcher.conversation_id)
+                .is_some_and(|active| active != turn_id)
+        {
+            info!(
+                conversation_id = %self.watcher.conversation_id,
+                %turn_id,
+                "background stream: user turn took over"
+            );
+            return Err(broadcast::error::RecvError::Closed);
+        }
+        Ok(ev)
     }
 }
 
@@ -564,6 +597,19 @@ mod tests {
     }
 
     async fn rig_with_opts(title_only: bool, pending_started_ttl: std::time::Duration) -> Rig {
+        rig_with_capacity(title_only, pending_started_ttl, 64).await
+    }
+
+    async fn rig_with_capacity(title_only: bool, pending_started_ttl: std::time::Duration, capacity: usize) -> Rig {
+        rig_with_source(title_only, pending_started_ttl, capacity, None).await
+    }
+
+    async fn rig_with_source(
+        title_only: bool,
+        pending_started_ttl: std::time::Duration,
+        capacity: usize,
+        source: Option<BackgroundSubscription>,
+    ) -> Rig {
         let db = init_database_memory().await.unwrap();
         let user_repo = SqliteUserRepository::new(db.pool().clone());
         let user = user_repo.create_user("user-1", "hash").await.unwrap();
@@ -588,9 +634,9 @@ mod tests {
         })
         .await
         .unwrap();
-        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(capacity * 2));
         let runtime_state = Arc::new(ConversationRuntimeStateService::default());
-        let (tx, _) = broadcast::channel(64);
+        let (tx, _) = broadcast::channel(capacity);
         let watcher = BackgroundStreamWatcher {
             conversation_id: "conv-1".into(),
             user_id: user.id.clone(),
@@ -601,7 +647,10 @@ mod tests {
             title_only,
             pending_started_ttl,
         };
-        let handle = tokio::spawn(watcher.run(tx.subscribe()));
+        let rx = source
+            .map(WatcherSource::Session)
+            .unwrap_or_else(|| tx.subscribe().into());
+        let handle = tokio::spawn(watcher.run(rx));
         Rig {
             user_id: user.id,
             repo,
@@ -677,6 +726,141 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         None
+    }
+
+    // Fit the whole burst in the session channel, but exceed the former
+    // 256-frame forwarding queue. A second turn is ready before the first
+    // relay commits its final row, so reading past Finish loses data too.
+    #[tokio::test]
+    async fn background_burst_and_following_turn_are_persisted_exactly_once() {
+        let rig = rig_with_capacity(false, PENDING_STARTED_TTL, 512).await;
+        let mut ws = rig.bus.subscribe();
+        let mut expected = String::new();
+        for i in 0..460 {
+            let content = format!("{i}🌱");
+            expected.push_str(&content);
+            rig.tx.send(AgentStreamEvent::Text(TextEventData { content })).unwrap();
+        }
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData { content: "next".into() }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+        let mut completions = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while completions < 2 {
+                let event = ws.recv().await.unwrap();
+                assert_ne!(
+                    event.name, "conversation.deliveryGap",
+                    "a frame was lost before storage"
+                );
+                completions += usize::from(event.name == "turn.completed");
+            }
+        })
+        .await
+        .expect("both turns should finish without a third event waking the watcher");
+        let rows = rows_of_type(&rig, "text").await;
+        assert_eq!(rows.len(), 2);
+        for text in [expected.as_str(), "next"] {
+            assert!(
+                rows.iter().any(|row| {
+                    row.status.as_deref() == Some("finish")
+                        && serde_json::from_str::<serde_json::Value>(&row.content).unwrap()["content"] == text
+                }),
+                "missing complete text of length {}",
+                text.len()
+            );
+        }
+        assert!(rows_of_type(&rig, "error").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_burst_exceeding_channel_capacity_reaches_sqlite_and_live_view() {
+        use aionui_ai_agent::session_agent::SessionAgentTask;
+        use aionui_session::{
+            BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope, SessionEvent,
+            TurnOutcome,
+        };
+        use futures_util::{StreamExt, stream};
+
+        struct Burst(Arc<tokio::sync::Notify>);
+        #[async_trait::async_trait]
+        impl SessionBackend for Burst {
+            async fn dispatch(&self, _: Command) -> Result<CommandReceipt, BackendError> {
+                panic!("a background report must never dispatch or replay a command")
+            }
+            fn events(&self) -> stream::BoxStream<'static, SessionEnvelope> {
+                let ready = self.0.clone();
+                stream::once(async move { ready.notified().await })
+                    .flat_map(|_| {
+                        stream::iter(
+                            (0..1200)
+                                .map(|i| SessionEvent::MessageDelta {
+                                    item_id: "one".into(),
+                                    text: format!("{i};"),
+                                })
+                                .chain([SessionEvent::TurnResult {
+                                    is_error: false,
+                                    api_error_status: None,
+                                    result_text: String::new(),
+                                    epoch: 1,
+                                    outcome: TurnOutcome::EndTurn,
+                                }]),
+                        )
+                    })
+                    .map(|event| SessionEnvelope {
+                        session_id: "conv-1".into(),
+                        turn_gen: 1,
+                        event,
+                    })
+                    .boxed()
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let session = SessionAgentTask::new(
+            aionui_common::AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            Arc::new(Burst(ready.clone())),
+            None,
+        );
+        let rig = rig_with_source(false, PENDING_STARTED_TTL, 1024, Some(session.subscribe_background())).await;
+        let mut ws = rig.bus.subscribe();
+        ready.notify_one();
+        let mut live = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let evt = ws.recv().await.unwrap();
+                assert_ne!(evt.name, "conversation.deliveryGap");
+                if evt.name == "turn.completed" {
+                    break;
+                }
+                if evt.name == "message.stream" && evt.data["type"] == "content" {
+                    assert_eq!(evt.data["data"]["offset_utf16"], live.len());
+                    live.push_str(evt.data["data"]["content"].as_str().unwrap());
+                }
+            }
+        })
+        .await
+        .expect("the session should finish despite slow persistence");
+        let expected: String = (0..1200).map(|i| format!("{i};")).collect();
+        assert_eq!(live, expected);
+        let rows = rows_of_type(&rig, "text").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status.as_deref(), Some("finish"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rows[0].content).unwrap()["content"],
+            expected
+        );
     }
 
     fn settled_card_with(call_id: &str, status: ToolCallStatus) -> AgentStreamEvent {

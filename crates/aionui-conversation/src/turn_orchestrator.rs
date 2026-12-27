@@ -299,10 +299,13 @@ impl ConversationTurnOrchestrator {
             // the same card counting up — so these totals span the attempts.
             .with_superseding_tip_totals(input.superseding_tips.clone());
 
-            let rx = agent.subscribe();
-            if let AgentInstance::Session(task) = &agent {
-                relay.relay_window = Some(task.open_relay_window());
-            }
+            let rx = if let AgentInstance::Session(task) = &agent {
+                let (rx, window) = task.subscribe_for_turn();
+                relay.relay_window = Some(window);
+                rx
+            } else {
+                agent.subscribe()
+            };
             if let Some(mode) = input
                 .required_runtime_mode
                 .as_deref()

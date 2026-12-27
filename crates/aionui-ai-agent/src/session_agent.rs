@@ -37,11 +37,17 @@ use aionui_common::AgentType;
 use aionui_db::{IAcpSessionRepository, IMcpServerRepository, SaveRuntimeStateParams};
 use aionui_realtime::EventBroadcaster;
 
+mod tool_output;
+
+mod relay_windows;
+use relay_windows::RelayWindows;
+pub use relay_windows::{BackgroundFrame, BackgroundSubscription};
+
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 // Leave room for the synchronous Start, force-finish and catalog notifications.
-// Only the active turn relay participates. Idle/background observers must never
-// pin the pump, and dropping the relay must release a blocked producer.
+// A foreground turn owns delivery while active. Between turns only the
+// persistence watcher applies pressure, never optional observers.
 const RELAY_BUDGET: usize = EVENT_CHANNEL_CAPACITY - 32;
 
 pub struct RelayWindow(Arc<tokio::sync::Semaphore>);
@@ -128,7 +134,7 @@ fn reasoning_effort_option(
 /// the translator writes and `subscribe()` reads, plus liveness bookkeeping.
 struct SessionRuntime {
     delivery_failed: std::sync::atomic::AtomicBool,
-    relay_window: std::sync::Mutex<std::sync::Weak<tokio::sync::Semaphore>>,
+    windows: std::sync::Mutex<RelayWindows>,
     dispatch_cancel: crate::agent_runtime::DispatchCancellation,
     tx: broadcast::Sender<AgentStreamEvent>,
     last_activity_ms: AtomicI64,
@@ -196,26 +202,29 @@ struct CapsFallback {
 }
 
 impl SessionRuntime {
+    fn send_frame(&self, event: AgentStreamEvent) -> bool {
+        self.windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(&self.tx, event)
+    }
+
     async fn publish(&self, event: AgentStreamEvent) {
-        let window = self.relay_window.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
         // A preview is useful only during an active relay. Never wait for it
         // or compete with a backlogged reply, approval or terminal frame.
         if matches!(event, AgentStreamEvent::Preview { .. }) {
-            let Some(window) = window else { return };
+            let Some(window) = self.windows.lock().unwrap_or_else(|e| e.into_inner()).active() else {
+                return;
+            };
             if window.available_permits() > RELAY_BUDGET / 2
                 && let Ok(permit) = window.try_acquire()
-                && self.tx.send(event).is_ok()
+                && self.send_frame(event)
             {
                 permit.forget();
             }
             return;
         }
-        if let Some(window) = window
-            && let Ok(permit) = window.acquire().await
-        {
-            permit.forget();
-        }
-        let _ = self.tx.send(event);
+        RelayWindows::publish(&self.windows, &self.tx, event).await;
     }
 
     fn touch(&self) {
@@ -312,7 +321,7 @@ impl SessionRuntime {
         if already {
             return;
         }
-        let _ = self.tx.send(AgentStreamEvent::Finish(FinishEventData {
+        self.send_frame(AgentStreamEvent::Finish(FinishEventData {
             session_id: self.session_id(),
         }));
     }
@@ -517,11 +526,26 @@ impl SessionAgentTask {
         self.backend.prompt_context_revision()
     }
 
+    /// Register the foreground receiver and switch ownership atomically
+    /// with respect to publication, including synchronous control events.
+    pub fn subscribe_for_turn(&self) -> (broadcast::Receiver<AgentStreamEvent>, RelayWindow) {
+        let mut windows = self.runtime.windows.lock().unwrap_or_else(|e| e.into_inner());
+        (self.runtime.tx.subscribe(), windows.open())
+    }
+
     /// Called immediately after subscribing the sole persistence consumer.
     pub fn open_relay_window(&self) -> RelayWindow {
-        let budget = Arc::new(tokio::sync::Semaphore::new(RELAY_BUDGET));
-        *self.runtime.relay_window.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&budget);
-        RelayWindow(budget)
+        self.runtime.windows.lock().unwrap_or_else(|e| e.into_inner()).open()
+    }
+
+    /// Subscribe the single between-turn persistence owner before the pump
+    /// can enqueue the first burst. Ordinary subscribers remain best effort.
+    pub fn subscribe_background(&self) -> BackgroundSubscription {
+        self.runtime
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribe()
     }
 
     /// Build a task around an already-opened `SessionBackend` and start the
@@ -603,7 +627,7 @@ impl SessionAgentTask {
         let restored_effort = catalog_preload.restored_effort.clone();
         let runtime = Arc::new(SessionRuntime {
             delivery_failed: Default::default(),
-            relay_window: Default::default(),
+            windows: Default::default(),
             dispatch_cancel: Default::default(),
             tx,
             last_activity_ms: AtomicI64::new(now_ms()),
@@ -1493,7 +1517,7 @@ impl IAgentTask for SessionAgentTask {
         // AFTER the first text delta, so it cannot drive an at-the-front Start — the
         // send call is the correct, ordering-stable anchor. session_id is None on the
         // very first turn (backend not yet bound) and filled on every subsequent turn.
-        let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
+        self.runtime.send_frame(AgentStreamEvent::Start(StartEventData {
             session_id: self.runtime.session_id(),
         }));
         self.runtime.set_status(ConversationStatus::Running);
@@ -2817,7 +2841,7 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
     if !config_options.is_empty()
         && let Ok(v) = serde_json::to_value(serde_json::json!({ "config_options": config_options }))
     {
-        let _ = runtime.tx.send(AgentStreamEvent::AcpConfigOption(v));
+        runtime.send_frame(AgentStreamEvent::AcpConfigOption(v));
     }
 }
 
@@ -2842,14 +2866,9 @@ fn spawn_event_pump(
     // removing it from the manager map) drops that Arc → backend `Drop` → reader
     // abort + `kill_on_drop` → `event_tx` drops → this stream Closes → the loop ends.
     tokio::spawn(async move {
-        // Per-tool accumulated live output for codex `ToolOutputDelta` (streamed
-        // command stdout). The frontend merges `tool_call` frames by call_id with a
-        // shallow REPLACE of `output` (hooks.ts: `{...existing, ...new}`), so we must
-        // send the CUMULATIVE text each time, not the delta — otherwise each chunk
-        // overwrites the last and only the final chunk shows. Keyed by item_id (==
-        // the ToolCall tool_use_id). The authoritative full output still arrives on
-        // the completed ToolResult, which harmlessly replaces this live view.
-        let mut tool_output: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        // The renderer replaces output on each tool update. Send cumulative
+        // bounded previews until the actual tool result supersedes them.
+        let mut tool_output = tool_output::Previews::default();
         // In-flight workflow/subagent refs, mirroring `state::background_active`
         // (any non-terminal roster entry ⇒ in-flight). claude's non-blocking
         // Workflow turn emits MULTIPLE `result` frames: the LAUNCH result arrives
@@ -2964,6 +2983,12 @@ fn spawn_event_pump(
                     }
                     None => break,
                 },
+                _ = tool_output.due() => {
+                    if let Some(frame) = tool_output.pop(&tool_name) {
+                        runtime.publish(frame).await;
+                    }
+                    continue;
+                }
                 _ = progress_tick.tick(), if !workflow_cards.is_empty() => {
                     let now = aionui_common::now_ms();
                     for card in workflow_cards.values_mut() {
@@ -2996,6 +3021,9 @@ fn spawn_event_pump(
                         "session-pump: turn gen advanced; per-turn suppression state reset"
                     );
                 }
+                // A new generation can arrive without the preceding terminal.
+                // An old preview must never start a tool in the new turn.
+                tool_output.advance_generation(&open_tools, &tool_args);
                 last_seen_turn_gen = env.turn_gen;
                 runtime.set_status(ConversationStatus::Running);
                 terminal_result_seen = false;
@@ -3069,11 +3097,16 @@ fn spawn_event_pump(
             // ToolOutputDelta needs pump-local accumulation (see above), so it is
             // handled here rather than in the stateless translate_event.
             if let SessionEvent::ToolOutputDelta { item_id, text } = &env.event {
+                if (env.turn_gen != last_seen_turn_gen || terminal_result_seen || synthetic_finish_emitted)
+                    && !(open_tools.contains_key(item_id) && is_detached_exec_call(tool_args.get(item_id)))
+                {
+                    continue;
+                }
                 // Streamed tool stdout is user-visible output — this turn is not blank.
                 saw_visible_output = true;
-                let first = !tool_output.contains_key(item_id);
-                let acc = tool_output.entry(item_id.clone()).or_default();
-                acc.push_str(text);
+                let acc = tool_output.tail(item_id);
+                let first = acc.first();
+                acc.push(text);
                 // Only consecutive, already-ready output for this exact call.
                 // Never wait for another chunk, skip a control frame, or delay
                 // the first visible byte. Bound work in one pump iteration.
@@ -3093,25 +3126,27 @@ fn spawn_event_pump(
                         if next_id != item_id || next.turn_gen != env.turn_gen || next.session_id != env.session_id {
                             break;
                         }
-                        acc.push_str(delta);
+                        acc.push(delta);
                         let _ = events.next().await;
                     }
                 }
-                runtime
-                    .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
-                        call_id: item_id.clone(),
-                        // The wire delta carries no name; use the remembered one so this
-                        // live-output frame doesn't overwrite the persisted row's name to "".
-                        name: tool_name.get(item_id).cloned().unwrap_or_default(),
-                        args: serde_json::Value::Null,
-                        status: ToolCallStatus::Running,
-                        input: None,
-                        output: Some(acc.clone()),
-                        description: None,
-                        parent_call_id: None,
-                    }))
-                    .await;
+                if let Some(frame) = tool_output.update(item_id, &tool_name) {
+                    runtime.publish(frame).await;
+                }
                 continue;
+            }
+
+            if matches!(
+                env.event,
+                SessionEvent::MessageDelta { .. }
+                    | SessionEvent::ThoughtDelta { .. }
+                    | SessionEvent::Permission { .. }
+                    | SessionEvent::PermissionResolved { .. }
+                    | SessionEvent::Ask { .. }
+                    | SessionEvent::AskResolved { .. }
+                    | SessionEvent::TurnStarted { .. }
+            ) {
+                tool_output.cancel_pending();
             }
 
             // Async catalog discovery (claude `initialize` / codex `model/list` +
@@ -3314,18 +3349,18 @@ fn spawn_event_pump(
                             for (call_id, name) in open_tools.drain() {
                                 runtime
                                     .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                        output: tool_output.remove(&call_id).map(|tail| tail.snapshot()),
                                         call_id,
                                         name,
                                         args: serde_json::Value::Null,
                                         status: ToolCallStatus::Canceled,
                                         input: None,
-                                        output: None,
                                         description: None,
                                         parent_call_id: None,
                                     }))
                                     .await;
                             }
-                            tool_output.clear();
+                            tool_output = tool_output::Previews::default();
                             tool_name.clear();
                             saw_visible_output = false;
                             // Idempotent clean-converge shared with the watchdog kill
@@ -3354,6 +3389,7 @@ fn spawn_event_pump(
                 );
             }
 
+            let mut result_preview = None;
             // Drive the coarse status off the turn-boundary events so `status()`
             // reflects running/finished (the app gates the sidebar spinner on it).
             match &env.event {
@@ -3384,6 +3420,7 @@ fn spawn_event_pump(
                     tool_args.insert(tool_use_id.clone(), input.clone());
                 }
                 SessionEvent::ToolResult { tool_use_id, .. } => {
+                    result_preview = tool_output.remove(tool_use_id);
                     open_tools.remove(tool_use_id);
                 }
                 SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. } if !suppress_intermediate_finish => {
@@ -3449,12 +3486,12 @@ fn spawn_event_pump(
                         );
                         runtime
                             .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                output: tool_output.remove(&call_id).map(|tail| tail.snapshot()),
                                 call_id,
                                 name,
                                 args: serde_json::Value::Null,
                                 status: ToolCallStatus::Canceled,
                                 input: None,
-                                output: None,
                                 description: None,
                                 parent_call_id: None,
                             }))
@@ -3492,7 +3529,12 @@ fn spawn_event_pump(
                     // still open past this turn end (detached exec): their terminal
                     // arrives minutes later and `stamp_tool_name` must still find the
                     // name, or the card re-renders nameless.
-                    tool_output.retain(|call_id, _| open_tools.contains_key(call_id));
+                    tool_output.retain_open(&open_tools);
+                    // Settle the last pending update for detached calls before
+                    // Finish so a timer cannot reopen the completed turn.
+                    while let Some(frame) = tool_output.pop(&tool_name) {
+                        runtime.publish(frame).await;
+                    }
                     tool_name.retain(|call_id, _| open_tools.contains_key(call_id));
                     // Reset the per-turn visibility flag for the next turn.
                     saw_visible_output = false;
@@ -3519,6 +3561,14 @@ fn spawn_event_pump(
                 broadcast_usage_frame(bus.as_ref(), &conversation_id, &user_id, &env.event);
             }
             for mut ev in translate_event(env.event, &conversation_id, terminal_result_seen) {
+                // A result with no text would otherwise keep the last *sent*
+                // snapshot, even if newer output is still waiting for a tick.
+                if let AgentStreamEvent::ToolCall(data) = &mut ev
+                    && data.output.is_none()
+                    && let Some(tail) = result_preview.take()
+                {
+                    data.output = Some(tail.snapshot());
+                }
                 // Keep the tool name alive across a call's multi-frame lifecycle (see
                 // `stamp_tool_name`): the terminal ToolResult frame leaves the name
                 // empty, and the upsert-by-call_id persistence would otherwise clobber
@@ -3622,21 +3672,29 @@ fn spawn_event_pump(
             runtime.publish(AgentStreamEvent::WorkflowProgress(data)).await;
         }
         runtime.set_live_background_tasks(workflow_cards.len());
-        if runtime.delivery_failed.load(Ordering::Acquire) {
-            for (call_id, name) in open_tools {
-                runtime
-                    .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
-                        call_id,
-                        name,
-                        args: serde_json::Value::Null,
-                        status: ToolCallStatus::Canceled,
-                        input: None,
-                        output: None,
-                        description: None,
-                        parent_call_id: None,
-                    }))
-                    .await;
+        let failed = runtime.delivery_failed.load(Ordering::Acquire);
+        for (call_id, name) in open_tools {
+            let tail = tool_output.remove(&call_id);
+            // EOF cannot publish another Running update. Close unfinished
+            // previews with their last tail. Preserve detached calls kept
+            // open by a clean turn, and the existing fatal teardown path.
+            if !failed && (tail.is_none() || is_detached_exec_call(tool_args.get(&call_id))) {
+                continue;
             }
+            runtime
+                .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                    call_id,
+                    name,
+                    args: serde_json::Value::Null,
+                    status: ToolCallStatus::Canceled,
+                    input: None,
+                    output: tail.map(|tail| tail.snapshot()),
+                    description: None,
+                    parent_call_id: None,
+                }))
+                .await;
+        }
+        if failed {
             runtime
                 .publish(AgentStreamEvent::Error(session_delivery_error().into_stream_error()))
                 .await;
@@ -10250,6 +10308,53 @@ mod pump_tests {
     }
 
     #[tokio::test]
+    async fn concurrent_background_sessions_preserve_order_with_slow_readers() {
+        for count in [1, 5, 10, 20] {
+            let mut jobs = tokio::task::JoinSet::new();
+            for idx in 0..count {
+                let task = SessionAgentTask::new(
+                    AgentType::Acp,
+                    format!("conv-{idx}"),
+                    "u".into(),
+                    "/w".into(),
+                    Arc::new(HeldOpenScriptBackend {
+                        script: vec![],
+                        gate: Arc::new(tokio::sync::Notify::new()),
+                    }),
+                    None,
+                );
+                let mut rx = task.subscribe_background();
+                jobs.spawn(async move {
+                    for i in 0..2048 {
+                        task.runtime
+                            .publish(AgentStreamEvent::Text(TextEventData {
+                                content: format!("{idx}/{i}"),
+                            }))
+                            .await;
+                    }
+                    task.runtime.publish(AgentStreamEvent::Finish(Default::default())).await;
+                });
+                jobs.spawn(async move {
+                    for i in 0..2048 {
+                        if i % 37 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        assert!(matches!(rx.recv().await, Ok(BackgroundFrame::Event(AgentStreamEvent::Text(data))) if data.content == format!("{idx}/{i}")));
+                    }
+                    assert!(matches!(rx.recv().await, Ok(BackgroundFrame::Event(AgentStreamEvent::Finish(_)))));
+                });
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while let Some(job) = jobs.join_next().await {
+                    job.unwrap();
+                }
+            })
+            .await
+            .expect("background sessions must not deadlock each other");
+        }
+    }
+
+    #[tokio::test]
     async fn relay_window_bounds_the_pump_and_releases_on_detach() {
         let task = SessionAgentTask::new(
             AgentType::Acp,
@@ -10330,6 +10435,177 @@ mod pump_tests {
         assert_eq!(outputs[8].1, format!("first{}", "x".repeat(1024)));
         assert_eq!(outputs[9], ("b".to_owned(), "other".to_owned()));
         assert_eq!(outputs[10].1, format!("first{}tail", "x".repeat(1024)));
+    }
+
+    fn queued_tool_preview(id: &str, detached: bool) -> Vec<SessionEnvelope> {
+        vec![
+            env(SessionEvent::ToolCall {
+                tool_use_id: id.into(),
+                name: format!("tool-{id}"),
+                subagent: aionui_session::SubagentKind::Inline,
+                input: if detached {
+                    serde_json::json!({ "source": "unifiedExecStartup" })
+                } else {
+                    serde_json::Value::Null
+                },
+                parent_tool_use_id: None,
+            }),
+            env(SessionEvent::ToolOutputDelta {
+                item_id: id.into(),
+                text: "first".into(),
+            }),
+            env(SessionEvent::ToolOutputDelta {
+                item_id: id.into(),
+                text: format!("{}tail", "x".repeat(8192)),
+            }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn turn_generation_discards_superseded_previews_but_preserves_detached_results() {
+        let mut script = queued_tool_preview("old", false);
+        script.extend(queued_tool_preview("live", true));
+        // The generation advances with neither TurnResult nor TurnStarted.
+        script.push(env_gen(
+            2,
+            SessionEvent::BackendTurnBound {
+                backend_turn_id: "new".into(),
+            },
+        ));
+        script.push(env(SessionEvent::ToolOutputDelta {
+            item_id: "old".into(),
+            text: "stale".into(),
+        }));
+        script.push(env_gen(
+            2,
+            SessionEvent::ToolResult {
+                tool_use_id: "live".into(),
+                is_error: false,
+                content: vec![],
+                parent_tool_use_id: None,
+            },
+        ));
+        let frames = drain_script(script).await;
+        let boundary = frames
+            .iter()
+            .position(|f| matches!(f, AgentStreamEvent::BackendTurnBound(_)))
+            .unwrap();
+        let [AgentStreamEvent::ToolCall(result)] = &frames[boundary + 1..] else {
+            panic!("only the detached result may follow the new generation");
+        };
+        assert_eq!(result.name, "tool-live");
+        assert_eq!(result.status, ToolCallStatus::Completed);
+        assert!(result.output.as_deref().unwrap().ends_with("tail"));
+    }
+
+    #[tokio::test]
+    async fn delayed_preview_does_not_split_text_or_reopen_after_approval_and_finish() {
+        let mut script = queued_tool_preview("bg", true);
+        script.push(env(SessionEvent::Permission {
+            request_id: "approve".into(),
+            kind: aionui_session::PermissionKind::Tool,
+            metadata: None,
+            tool_name: Some("tool-bg".into()),
+            input: None,
+        }));
+        script.push(env(SessionEvent::MessageDelta {
+            item_id: "answer".into(),
+            text: "ok".into(),
+        }));
+        script.push(env(SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 1,
+            outcome: aionui_session::TurnOutcome::EndTurn,
+        }));
+        let frames = drain_script(script).await;
+        let approval = frames
+            .iter()
+            .position(|f| matches!(f, AgentStreamEvent::AcpPermission(_)))
+            .unwrap();
+        assert!(
+            matches!(&frames[approval + 1..], [AgentStreamEvent::Text(t), AgentStreamEvent::Finish(_)] if t.content == "ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_settles_preview_with_its_latest_tail_instead_of_another_running_frame() {
+        let frames = drain_script(queued_tool_preview("pending", false)).await;
+        let Some(AgentStreamEvent::ToolCall(last)) = frames.last() else {
+            panic!("expected a terminal tool call");
+        };
+        assert_eq!(last.status, ToolCallStatus::Canceled);
+        assert_eq!(last.name, "tool-pending");
+        assert!(last.output.as_deref().unwrap().ends_with("tail"));
+    }
+
+    #[tokio::test]
+    async fn noisy_tool_previews_yield_to_full_results_and_close_with_the_latest_tail() {
+        use aionui_session::{CancelReason, SubagentKind, TurnOutcome};
+        let mut script = Vec::new();
+        for id in ["done", "empty", "stopped"] {
+            script.push(env(SessionEvent::ToolCall {
+                tool_use_id: id.into(),
+                name: format!("tool-{id}"),
+                subagent: SubagentKind::Inline,
+                input: serde_json::Value::Null,
+                parent_tool_use_id: None,
+            }));
+            for text in ["first".into(), "x".repeat(128 * 1024), "最後".into()] {
+                script.push(env(SessionEvent::ToolOutputDelta {
+                    item_id: id.into(),
+                    text,
+                }));
+            }
+        }
+        let full = "authoritative result".repeat(8192);
+        for (id, content) in [("done", vec![ToolResultContent::Text(full.clone())]), ("empty", vec![])] {
+            script.push(env(SessionEvent::ToolResult {
+                tool_use_id: id.into(),
+                is_error: false,
+                content,
+                parent_tool_use_id: None,
+            }));
+        }
+        script.push(env(SessionEvent::TurnResult {
+            is_error: true,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 1,
+            outcome: TurnOutcome::Cancelled {
+                reason: CancelReason::UserCancel,
+            },
+        }));
+        let frames = drain_script(script).await;
+        assert!(matches!(frames.last(), Some(AgentStreamEvent::Finish(_))));
+        for id in ["done", "empty", "stopped"] {
+            let calls: Vec<_> = frames
+                .iter()
+                .filter_map(|f| match f {
+                    AgentStreamEvent::ToolCall(d) if d.call_id == id => Some(d),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls[1].output.as_deref(), Some("first"));
+            assert!(calls.iter().all(|d| d.name == format!("tool-{id}")));
+            let (terminal, running) = calls.split_last().unwrap();
+            assert!(running.iter().all(|d| d.status == ToolCallStatus::Running));
+            assert_eq!(
+                terminal.status,
+                if id == "stopped" {
+                    ToolCallStatus::Canceled
+                } else {
+                    ToolCallStatus::Completed
+                }
+            );
+            let output = terminal.output.as_ref().unwrap();
+            if id == "done" {
+                assert_eq!(output, &full);
+            } else {
+                assert!(output.ends_with("最後") && output.len() <= 64 * 1024);
+            }
+        }
     }
 
     // codex ToolOutputDelta (streamed command stdout) must surface as tool_call
