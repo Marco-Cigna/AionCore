@@ -58,6 +58,18 @@ async fn acp_terminate_is_default_noop_isolation() {
     );
 }
 
+#[tokio::test]
+async fn acp_delivery_failure_terminates_the_bridge_once() {
+    let io = CountingTerminateIo::new();
+    let counter = io.terminate_counter();
+    let backend = AcpSessionBackend::build_with_io("acp-failed", Box::new(io)).await;
+
+    backend.terminate_on_delivery_failure().await;
+    backend.terminate_on_delivery_failure().await;
+
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
 /// T3 (plan §5): the Layer A default. `FakeAgentIo` (and every non-process
 /// `AgentIo`) inherits the trait's default `terminate` no-op — it completes
 /// without panicking and does nothing. Only `ManagedProcessIo` overrides it to

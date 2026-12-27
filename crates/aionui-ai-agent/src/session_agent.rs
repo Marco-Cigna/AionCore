@@ -2958,7 +2958,7 @@ fn spawn_event_pump(
                         tracing::error!(conv_id = %conversation_id, "session event delivery failed; stopping pump without replay");
                         // Never kill an existing owner when a duplicate registration fails.
                         if matches!(failure, BackendError::Transport(_)) && let Some(backend) = backend.upgrade() {
-                            backend.terminate().await;
+                            backend.terminate_on_delivery_failure().await;
                         }
                         break;
                     }

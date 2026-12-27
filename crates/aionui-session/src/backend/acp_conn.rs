@@ -2241,7 +2241,7 @@ fn parse_acp_tool_content(update: &Value) -> Vec<crate::event::ToolResultContent
 
 #[async_trait::async_trait]
 impl SessionBackend for AcpSessionBackend {
-    async fn terminate(&self) {
+    async fn terminate_on_delivery_failure(&self) {
         self.suspend.terminate().await;
         self.pending_perm_options.lock().await.clear();
     }

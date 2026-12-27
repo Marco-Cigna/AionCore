@@ -134,10 +134,16 @@ pub trait SessionBackend: Send + Sync {
     /// `kill_on_drop`; during an in-flight turn the orchestrator legitimately
     /// holds a clone, so Drop never fires and the process outlives the kill.
     /// This gives the force-kill path a synchronous teardown that does not
-    /// depend on the Arc being last. Default no-op: backends whose teardown is
-    /// purely Drop-driven (and every test double) are unchanged — only the
-    /// direct-CLI claude/codex backends override this.
+    /// depend on the Arc being last. Backends with Drop-driven cancellation,
+    /// including ACP, inherit the no-op.
     async fn terminate(&self) {}
+
+    /// Stop a producer whose persistence stream has failed irrecoverably.
+    /// ACP needs explicit teardown here even though user cancellation leaves
+    /// its persistent bridge alone.
+    async fn terminate_on_delivery_failure(&self) {
+        self.terminate().await;
+    }
 
     /// Raise a permission request that originated OUTSIDE this backend's own
     /// wire, and block until the user answers it.
