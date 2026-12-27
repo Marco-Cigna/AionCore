@@ -5,9 +5,10 @@ use sqlx::SqlitePool;
 
 use crate::error::DbError;
 use crate::models::{
-    AssistantDefinitionRow, AssistantOverlayRow, AssistantOverrideRow, AssistantPreferenceRow, AssistantRow,
-    CreateAssistantParams, UpdateAssistantParams, UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams,
-    UpsertAssistantPreferenceParams, UpsertOverrideParams,
+    AssistantDefinitionIdentityRow, AssistantDefinitionRow, AssistantOverlayRow, AssistantOverrideRow,
+    AssistantPreferenceRow, AssistantRow, CreateAssistantParams, UpdateAssistantParams,
+    UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams,
+    UpsertOverrideParams,
 };
 use crate::repository::assistant::{
     IAssistantDefinitionRepository, IAssistantOverlayRepository, IAssistantOverrideRepository,
@@ -627,6 +628,37 @@ impl IAssistantDefinitionRepository for SqliteAssistantDefinitionRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn assistant_definition_identities(
+        &self,
+        user_id: &str,
+        assistant_ids: &[&str],
+    ) -> Result<Vec<AssistantDefinitionIdentityRow>, DbError> {
+        if assistant_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(assistant_ids).map_err(|e| DbError::Init(e.to_string()))?;
+        // Match get_by_assistant_id_for_user, including falling back to a
+        // builtin when an owner-specific definition was soft-deleted.
+        let rows = sqlx::query_as(
+            "SELECT assistant_id, source, name, avatar_type, avatar_value, updated_at
+             FROM assistant_definitions
+             WHERE id IN (
+                 SELECT (
+                     SELECT id FROM assistant_definitions
+                     WHERE (user_id IS NULL OR user_id = ?) AND assistant_id = requested.value
+                       AND deleted_at IS NULL
+                     ORDER BY user_id IS NULL ASC LIMIT 1
+                 )
+                 FROM json_each(?) requested
+             )",
+        )
+        .bind(user_id)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn get_by_assistant_id_including_deleted(
@@ -1593,6 +1625,59 @@ mod tests {
             .unwrap();
         assert_eq!(user_a.unwrap().id, "builtin_def");
         assert_eq!(user_b.unwrap().id, "builtin_def");
+    }
+
+    #[tokio::test]
+    async fn assistant_definition_identities_match_scoped_lookup_after_soft_delete() {
+        let (repo, _, _, _db) = setup_v2().await;
+        repo.upsert_global(&builtin_definition_params("global_def", "shared", None, "Builtin"))
+            .await
+            .unwrap();
+        repo.upsert_for_user(
+            USER_B,
+            &definition_params_with_id("user_def", "shared", None, "Override"),
+        )
+        .await
+        .unwrap();
+        repo.upsert_for_user(
+            USER_B,
+            &definition_params_with_id("private_def", "private", None, "Private"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            repo.assistant_definition_identities(USER_A, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for deleted in [false, true] {
+            if deleted {
+                assert!(repo.soft_delete_for_user(USER_B, "user_def", 1000).await.unwrap());
+            }
+            for user in [USER_A, USER_B] {
+                let mut keys = vec!["missing"; 1100];
+                keys.extend(["shared", "shared", "private"]);
+                let mut batch = repo.assistant_definition_identities(user, &keys).await.unwrap();
+                batch.sort_by(|a, b| a.assistant_id.cmp(&b.assistant_id));
+                let mut expected = Vec::new();
+                for id in ["private", "shared"] {
+                    if let Some(row) = repo.get_by_assistant_id_for_user(user, id).await.unwrap() {
+                        expected.push(AssistantDefinitionIdentityRow::from(row));
+                    }
+                }
+                assert_eq!(batch, expected);
+                assert_eq!(batch.len(), if user == USER_B { 2 } else { 1 });
+                assert_eq!(
+                    batch.last().unwrap().name,
+                    if user == USER_B && !deleted {
+                        "Override"
+                    } else {
+                        "Builtin"
+                    }
+                );
+            }
+        }
     }
 
     #[tokio::test]

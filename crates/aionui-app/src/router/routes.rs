@@ -69,8 +69,9 @@ async fn forward_event_bus_to_websocket(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(
                     skipped,
-                    "websocket event bus bridge lagged; skipped stale events and will continue"
+                    "websocket event bus bridge lagged, notifying subscribers for recovery"
                 );
+                ws_manager.resync_connections();
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -666,6 +667,12 @@ mod tests {
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(8);
         ws_manager.add_client_for_user("user-a".into(), "token".into(), outbound_tx);
 
+        // Saturate a second socket before overflowing the event bus. It
+        // cannot enqueue the gap signal, so only that peer must reconnect.
+        let (slow, mut stalled) = tokio::sync::mpsc::channel(1);
+        slow.try_send(WsOutbound::Text("queued".into())).unwrap();
+        ws_manager.add_client_for_user("user-a".into(), "token2".into(), slow);
+
         for sequence in 1..=3 {
             event_bus.broadcast(WebSocketMessage::new(
                 "test.beforeLag",
@@ -679,11 +686,16 @@ mod tests {
             json!({"user_id": "user-a", "sequence": 4}),
         ));
 
+        let mut saw_gap = false;
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 match outbound_rx.recv().await {
                     Some(WsOutbound::Text(text)) => {
                         let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if event["name"] == "realtime.deliveryGap" {
+                            assert_eq!(event["data"], json!({}));
+                            saw_gap = true;
+                        }
                         if event["name"] == "test.afterLag" {
                             break event;
                         }
@@ -695,6 +707,10 @@ mod tests {
         .await
         .expect("the bridge should deliver events after recovering from lag");
 
+        assert!(saw_gap);
+        assert!(matches!(stalled.try_recv(), Ok(WsOutbound::Text(s)) if s == "queued"));
+        assert!(stalled.is_closed());
+        assert!(!outbound_rx.is_closed());
         assert_eq!(delivered["data"]["sequence"], 4);
         bridge.abort();
     }

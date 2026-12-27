@@ -16,6 +16,7 @@
 //! `antigravity::version` keeps its own module only for the agy-specific
 //! notice copy.
 
+use crate::backend::delivery::EventSender;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -319,8 +320,8 @@ const NOTICE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 ///
 /// Retrying is free here: the caller is already a detached task whose only job
 /// is this notice.
-pub async fn broadcast_notice(
-    event_tx: &tokio::sync::broadcast::Sender<crate::backend::types::SessionEnvelope>,
+pub(crate) async fn broadcast_notice(
+    event_tx: &EventSender,
     envelope: crate::backend::types::SessionEnvelope,
     cli: &str,
 ) {
@@ -330,7 +331,7 @@ pub async fn broadcast_notice(
 /// [`broadcast_notice`] with an injectable deadline, so a test does not wait 30s
 /// to observe the give-up path.
 async fn broadcast_notice_within(
-    event_tx: &tokio::sync::broadcast::Sender<crate::backend::types::SessionEnvelope>,
+    event_tx: &EventSender,
     envelope: crate::backend::types::SessionEnvelope,
     cli: &str,
     timeout: std::time::Duration,
@@ -387,7 +388,7 @@ mod tests {
     /// notices were lost that way.
     #[tokio::test]
     async fn a_notice_broadcast_before_anyone_subscribes_still_arrives() {
-        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let (tx, _) = EventSender::channel(16);
         // Proof the send would have been LOST as written before: no receiver
         // exists, so the one-shot send fails outright.
         assert!(
@@ -418,7 +419,7 @@ mod tests {
     /// into waiting for anything.
     #[tokio::test]
     async fn an_already_subscribed_session_gets_the_notice_immediately() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let (tx, mut rx) = EventSender::channel(16);
         let started = tokio::time::Instant::now();
         broadcast_notice(&tx, notice_envelope("s2"), "claude").await;
         assert!(
@@ -431,7 +432,7 @@ mod tests {
     /// A session nobody ever listens to must not keep a task alive forever.
     #[tokio::test]
     async fn delivery_gives_up_once_the_deadline_passes() {
-        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let (tx, rx) = EventSender::channel(16);
         drop(rx);
         let started = tokio::time::Instant::now();
         broadcast_notice_within(&tx, notice_envelope("s3"), "agy", std::time::Duration::from_millis(120)).await;

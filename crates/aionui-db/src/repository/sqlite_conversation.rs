@@ -5,8 +5,8 @@ use aionui_common::{PaginatedResult, TimestampMs};
 
 use crate::error::DbError;
 use crate::models::{
-    ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationRow, MessageRow,
-    UpsertConversationAssistantSnapshotParams,
+    AssistantSnapshotIdentityRow, ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationRow,
+    MessageRow, UpsertConversationAssistantSnapshotParams,
 };
 use crate::repository::conversation::{
     ConversationFilters, ConversationRowUpdate, IConversationRepository, MentionableCandidatesParams,
@@ -643,6 +643,30 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(row)
     }
 
+    async fn assistant_snapshot_identities(
+        &self,
+        user_id: &str,
+        conversation_ids: &[&str],
+    ) -> Result<Vec<AssistantSnapshotIdentityRow>, DbError> {
+        if conversation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One bound JSON array keeps statement caching and the bind count
+        // independent of the page size, including unbounded list requests.
+        let ids = serde_json::to_string(conversation_ids).map_err(|e| DbError::Init(e.to_string()))?;
+        let rows = sqlx::query_as(
+            "SELECT s.conversation_id, s.assistant_id, s.assistant_source, s.agent_id
+             FROM conversation_assistant_snapshots s
+             INNER JOIN conversations c ON c.id = s.conversation_id
+             WHERE c.user_id = ? AND s.conversation_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(user_id)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     async fn upsert_assistant_snapshot(
         &self,
         user_id: &str,
@@ -1204,6 +1228,62 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(row)
     }
 
+    async fn find_message_key(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        msg_id: &str,
+        msg_type: &str,
+    ) -> Result<Option<String>, DbError> {
+        // All matches have the same non-null key. No duplicate winner or
+        // payload is needed. If an old row has invalid storage classes, let
+        // the full reader handle it rather than concealing a decode error.
+        let result = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT CASE WHEN typeof(m.id) = 'text' AND typeof(m.content) = 'text'
+                          AND typeof(m.hidden) = 'integer' AND typeof(m.created_at) = 'integer'
+                          AND typeof(m.backend_turn_id) IN ('null', 'text')
+                          AND typeof(m.position) IN ('null', 'text') AND typeof(m.status) IN ('null', 'text')
+                         THEN m.msg_id END
+             FROM messages m INDEXED BY idx_messages_msg_id
+             INNER JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ? LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(conv_id)
+        .bind(msg_id)
+        .bind(msg_type)
+        .fetch_optional(&self.pool)
+        .await;
+        match result {
+            Ok(None) => return Ok(None),
+            Ok(Some(Some(key))) => return Ok(Some(key)),
+            Ok(Some(None)) => {}
+            Err(sqlx::Error::Database(e)) if e.message() == "no such index: idx_messages_msg_id" => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self
+            .get_message_by_msg_id(user_id, conv_id, msg_id, msg_type)
+            .await?
+            .map(|row| row.msg_id.unwrap_or(row.id)))
+    }
+
+    async fn text_receipt_status(&self, user_id: &str, conv_id: &str, msg_id: &str) -> Result<Option<String>, DbError> {
+        // Receipts reference fresh text. Keep the inexpensive newest-first
+        // path, and don't allocate and decode the message payload.
+        let status: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT m.status FROM messages m
+             INNER JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?",
+        )
+        .bind(user_id)
+        .bind(conv_id)
+        .bind(msg_id)
+        .bind("text")
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(status.flatten())
+    }
+
     async fn get_message_by_msg_id(
         &self,
         user_id: &str,
@@ -1211,19 +1291,50 @@ impl IConversationRepository for SqliteConversationRepository {
         msg_id: &str,
         msg_type: &str,
     ) -> Result<Option<MessageRow>, DbError> {
-        let row = sqlx::query_as::<_, MessageRow>(
-            "SELECT m.* FROM messages m \
-             INNER JOIN conversations c ON c.id = m.conversation_id \
-             WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?",
-        )
-        .bind(user_id)
-        .bind(conv_id)
-        .bind(msg_id)
-        .bind(msg_type)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row)
+        // SQLite sometimes scans the whole type index on misses. The triple
+        // isn't unique, and changing access order can change the legacy winner.
+        // Probe for a second match; use the old selection only on ambiguity.
+        // One statement keeps the same read view without BEGIN/COMMIT round trips.
+        let direct = "SELECT m.* FROM messages m \
+                      INNER JOIN conversations c ON c.id = m.conversation_id \
+                      WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?";
+        // Sparse tool-group lookups already have a cheap type index.
+        let sql = if matches!(msg_type, "text" | "tool_call") {
+            "WITH second_match AS NOT MATERIALIZED (
+                 SELECT 1 FROM messages m INDEXED BY idx_messages_msg_id
+                 INNER JOIN conversations c ON c.id = m.conversation_id
+                 WHERE c.user_id = ?1 AND m.conversation_id = ?2 AND m.msg_id = ?3 AND m.type = ?4
+                 LIMIT 1 OFFSET 1
+             )
+             SELECT m.* FROM messages m INDEXED BY idx_messages_msg_id
+             INNER JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.user_id = ?1 AND m.conversation_id = ?2 AND m.msg_id = ?3 AND m.type = ?4
+               AND NOT EXISTS (SELECT 1 FROM second_match)
+             UNION ALL
+             SELECT m.* FROM messages m
+             INNER JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.user_id = ?1 AND m.conversation_id = ?2 AND m.msg_id = ?3 AND m.type = ?4
+               AND EXISTS (SELECT 1 FROM second_match)"
+        } else {
+            direct
+        };
+        let lookup = |query: &'static str| {
+            sqlx::query_as::<_, MessageRow>(query)
+                .bind(user_id)
+                .bind(conv_id)
+                .bind(msg_id)
+                .bind(msg_type)
+                .fetch_optional(&self.pool)
+        };
+        let result = lookup(sql).await;
+        match result {
+            // Incomplete legacy schemas may lack the index. Do not mask other
+            // errors, including failed decodes or a busy database.
+            Err(sqlx::Error::Database(e)) if e.message() == "no such index: idx_messages_msg_id" => {
+                Ok(lookup(direct).await?)
+            }
+            other => Ok(other?),
+        }
     }
 
     async fn list_stale_runtime_messages(&self) -> Result<Vec<StaleRuntimeMessageRow>, DbError> {

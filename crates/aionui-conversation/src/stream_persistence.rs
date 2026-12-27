@@ -38,6 +38,8 @@ fn log_persist_error(err: &DbError, message: &'static str) {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TextSegmentState {
+    /// Browser string offset for the next delta, reset at segment boundaries.
+    pub offset_utf16: usize,
     pub id: String,
     pub buffer: String,
     pub created_at: i64,
@@ -601,7 +603,7 @@ impl StreamPersistenceAdapter {
     ) -> bool {
         let existing = self
             .repo
-            .get_message_by_msg_id(&self.user_id, &self.conversation_id, &data.call_id, "tool_call")
+            .find_message_key(&self.user_id, &self.conversation_id, &data.call_id, "tool_call")
             .await
             .unwrap_or(None);
         if existing.is_none() {

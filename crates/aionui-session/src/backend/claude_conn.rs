@@ -13,6 +13,7 @@
 //! stdin + flush, bumps `turn_gen`, and synthesizes `PromptAccepted`
 //! (Synthesized — claude has no native prompt-ack wire signal).
 
+use crate::backend::delivery::EventSender;
 use std::sync::Arc;
 
 use aionui_process::Spawner;
@@ -409,7 +410,7 @@ pub struct ClaudeSessionBackend {
     /// task stamps it onto each envelope). See §5.4.
     turn_gen: Arc<std::sync::atomic::AtomicU64>,
     /// Broadcast of wrapped events; `events()` resubscribes.
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     /// F-4 self-suspend controller: owns the live `{reader, io}` pair and the
     /// Active⇄Dormant slot. When `idle_ttl` is set, the idle timer closes the
     /// process after inactivity and `dispatch` re-spawns (`--resume`) it via
@@ -785,7 +786,7 @@ struct CostLedger {
 struct ClaudeReaderState {
     session_id: String,
     turn_gen: Arc<std::sync::atomic::AtomicU64>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     pending_perms: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
     discovered_model: Arc<std::sync::Mutex<Option<String>>>,
     /// #98/#101: shared catalog the reader fills from the initialize control_response.
@@ -907,7 +908,7 @@ impl ClaudeSessionBackend {
         // B-CLAUDE-INIT: only let the wire fill current_model when config did NOT
         // supply one (config is authoritative; the init frame is the fallback).
         let want_init_model = config.model.is_none();
-        let (event_tx, _) = broadcast::channel(1024);
+        let (event_tx, _) = EventSender::channel(1024);
 
         let stdio = io.take_stdio().await;
         let (stdin, stdout) = match stdio {
@@ -1641,7 +1642,7 @@ async fn reader_task(
     stdout: Option<aionui_process::BoxedStdout>,
     io: Arc<dyn AgentIo>,
     turn_gen: Arc<std::sync::atomic::AtomicU64>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     pending_perms: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
     discovered_model: Arc<std::sync::Mutex<Option<String>>>,
     discovered_caps: Arc<std::sync::Mutex<DiscoveredCaps>>,
@@ -1674,6 +1675,7 @@ async fn reader_task(
     };
 
     let mut parser = ClaudeAdapter::new();
+    let mut pressure = super::event_pressure::EventPressure::default();
     let mut chunk = [0u8; 4096];
     // Startup-only zero-frame liveness check (resume-hang); armed below at the read
     // loop. `seen_frame` is process-level + ONE-SHOT — see the loop comment for the
@@ -1923,6 +1925,8 @@ async fn reader_task(
                 "claude stdout read: awaiting bytes"
             );
         }
+        // Each read can contain multiple frames.
+        pressure.before_batch(&event_tx, 16).await;
         let read = if seen_frame {
             // Proven alive → unbounded read (a long turn is never timed), BUT raced
             // against the process's exit watch so a Windows pipe-EOF stall (a surviving
@@ -2329,7 +2333,7 @@ fn sniff_init(
     frame: &serde_json::Value,
     want_init_model: bool,
     discovered_model: &Arc<std::sync::Mutex<Option<String>>>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: u64,
     wake_session_slot: &Arc<std::sync::Mutex<String>>,
@@ -2422,7 +2426,7 @@ fn sniff_init(
 fn sniff_mode(
     frame: &serde_json::Value,
     current_mode_override: &Arc<std::sync::Mutex<Option<String>>>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: u64,
 ) {
@@ -2471,7 +2475,7 @@ fn sniff_mode(
 fn sniff_control_initialize(
     frame: &serde_json::Value,
     discovered_caps: &Arc<std::sync::Mutex<DiscoveredCaps>>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: u64,
 ) {
@@ -2601,7 +2605,7 @@ fn sniff_control_initialize(
 fn sniff_mode_reject(
     frame: &serde_json::Value,
     current_mode_override: &Arc<std::sync::Mutex<Option<String>>>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: u64,
 ) {
@@ -2644,7 +2648,7 @@ fn sniff_mode_reject(
 fn sniff_set_config_reject(
     frame: &serde_json::Value,
     pending_set_config: &Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: u64,
 ) {
@@ -2742,12 +2746,7 @@ const XHIGH_LEVEL: &str = "xhigh";
 /// distinguish minted-vs-ours at the wire (the uuid namespace is the only signal,
 /// and the downstream precise match is the real gate). A `tool_result`-bearing user
 /// frame is skipped defensively (it is never one of our top-level prompts).
-fn sniff_replay_prompt_ack(
-    frame: &serde_json::Value,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
-    session_id: &str,
-    turn_gen: u64,
-) {
+fn sniff_replay_prompt_ack(frame: &serde_json::Value, event_tx: &EventSender, session_id: &str, turn_gen: u64) {
     use serde_json::Value;
     if frame.get("type").and_then(Value::as_str) != Some("user") {
         return;
@@ -2781,12 +2780,7 @@ fn sniff_replay_prompt_ack(
     });
 }
 
-fn sniff_session_info(
-    frame: &serde_json::Value,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
-    session_id: &str,
-    turn_gen: u64,
-) {
+fn sniff_session_info(frame: &serde_json::Value, event_tx: &EventSender, session_id: &str, turn_gen: u64) {
     use serde_json::Value;
     if frame.get("type").and_then(Value::as_str) != Some("control_response") {
         return;
@@ -2842,7 +2836,7 @@ fn sniff_session_info(
 /// best-effort and never affects the turn. No-op for any other frame.
 fn sniff_session_title(
     frame: &serde_json::Value,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: u64,
     title_gen: &TitleGenState,
@@ -2908,12 +2902,7 @@ fn sniff_session_title(
 ///
 /// `task_id` is the stable lifecycle key (= `r#ref`); `tool_use_id` is the parent
 /// ToolCall (= `parent_ref`); `subagent_type`/`workflow_name` is the label.
-fn sniff_task(
-    frame: &serde_json::Value,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
-    session_id: &str,
-    turn_gen: u64,
-) {
+fn sniff_task(frame: &serde_json::Value, event_tx: &EventSender, session_id: &str, turn_gen: u64) {
     use crate::event::SubagentStatus;
     use serde_json::Value;
     if frame.get("type").and_then(Value::as_str) != Some("system") {
@@ -3057,6 +3046,7 @@ impl SessionBackend for ClaudeSessionBackend {
     /// still holds an `Arc` to this backend.
     async fn terminate(&self) {
         self.suspend.terminate().await;
+        self.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
@@ -3460,6 +3450,10 @@ impl SessionBackend for ClaudeSessionBackend {
         }
     }
 
+    fn persistence_events(&self) -> BoxStream<'static, Result<SessionEnvelope, BackendError>> {
+        self.event_tx.persistence_events()
+    }
+
     fn events(&self) -> BoxStream<'static, SessionEnvelope> {
         let rx = self.event_tx.subscribe();
         // Hand-roll a stream over the broadcast receiver via `unfold` (avoids a
@@ -3470,7 +3464,10 @@ impl SessionBackend for ClaudeSessionBackend {
             loop {
                 match rx.recv().await {
                     Ok(env) => return Some((env, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "session event receiver lagged");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
@@ -5810,7 +5807,7 @@ mod tests {
     #[test]
     fn initialize_response_captures_resolved_models() {
         let caps = Arc::new(std::sync::Mutex::new(DiscoveredCaps::default()));
-        let (event_tx, _rx) = broadcast::channel(8);
+        let (event_tx, _rx) = EventSender::channel(8);
         // Shape live-captured from claude 2.1.231's initialize reply.
         let frame = serde_json::json!({
             "type": "control_response",
@@ -7676,7 +7673,7 @@ mod tests {
     fn sniff_init_rotates_wake_session_slot() {
         let slot = Arc::new(std::sync::Mutex::new("parent-sid".to_string()));
         let discovered_model = Arc::new(std::sync::Mutex::new(None));
-        let (event_tx, mut event_rx) = broadcast::channel(8);
+        let (event_tx, mut event_rx) = EventSender::channel(8);
         let frame = serde_json::json!({
             "type": "system", "subtype": "init",
             "session_id": "33333333-3333-4333-8333-333333333333"

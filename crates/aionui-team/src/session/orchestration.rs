@@ -13,7 +13,7 @@ pub(crate) struct Orchestration {
     pub(crate) checks: DashMap<String, BackgroundCheck>,
     pub(crate) verification_checks: DashMap<String, BackgroundCheck>,
     notices: Mutex<BTreeMap<String, String>>,
-    previous: Mutex<BTreeMap<String, Value>>,
+    pub(super) activity: Mutex<activity::Activity>,
     reads: Mutex<BTreeMap<String, (String, Instant, String)>>,
 }
 
@@ -318,27 +318,57 @@ impl TeamSession {
         Ok(result)
     }
 
-    pub(super) async fn lead_briefing(&self, tasks: &[TeamTask], cold: bool) -> String {
-        let mut state = self.live_state(tasks).await;
-        if let Some(lead) = self.scheduler.find_lead_slot_id().await {
-            state.remove(&lead);
-        }
-        let mut old = self.orchestration.previous.lock().unwrap_or_else(|p| p.into_inner());
-        let reset = cold || !self.efficiency_settings().wake_diff_enabled || old.is_empty();
-        let changed = state
-            .iter()
-            .filter(|(k, v)| reset || old.get(*k) != Some(*v))
-            .collect::<BTreeMap<_, _>>();
-        let removed = old.keys().filter(|k| !state.contains_key(*k)).collect::<Vec<_>>();
-        let delta = if changed.is_empty() && removed.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\nWorker activity (Unix ms, changes only): {}",
-                json!({"workers":changed,"removed":removed})
-            )
+    pub(crate) fn acknowledge_activity(&self, batch: &str, conversation: &str) {
+        let revision = self.turn_port.prompt_context_revision(conversation);
+        self.orchestration
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .acknowledge(batch, conversation, revision);
+    }
+
+    pub(crate) fn revalidate_activity(&self, batch: &str, conversation: &str, prompt: &mut String) {
+        let revision = self.turn_port.prompt_context_revision(conversation);
+        self.orchestration
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .revalidate(batch, revision, prompt);
+    }
+
+    pub(super) async fn lead_briefing(&self, agent: &TeamAgent, batch: &str, tasks: &[TeamTask], cold: bool) -> String {
+        let delta = match self.try_live_state(tasks).await {
+            Ok(mut workers) => {
+                workers.remove(&agent.slot_id);
+                let enabled = self.efficiency_settings().wake_diff_enabled;
+                static FIELD_EDITS: std::sync::LazyLock<bool> =
+                    std::sync::LazyLock::new(|| std::env::var("AIONUI_TEAM_ACTIVITY_DELTAS").as_deref() == Ok("1"));
+                let format = if enabled && agent.backend == "codex" {
+                    let revision = self.turn_port.prompt_context_revision(&agent.conversation_id);
+                    if *FIELD_EDITS {
+                        activity::Format::Fields(revision)
+                    } else {
+                        revision.map_or(activity::Format::Workers, activity::Format::Codex)
+                    }
+                } else {
+                    activity::Format::Workers
+                };
+                self.orchestration
+                    .activity
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .prepare(agent, batch, cold || !enabled, format, workers)
+            }
+            Err(_) => {
+                // A read failure must never imply that every worker disappeared.
+                self.orchestration
+                    .activity
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear(&agent.slot_id);
+                String::from("\nWorker activity unavailable.")
+            }
         };
-        *old = state;
         let dispatch = if self.efficiency_settings().auto_dispatch && !self.efficiency_settings().paused {
             "Auto-dispatch enabled. Leave independent work unowned unless directed."
         } else {

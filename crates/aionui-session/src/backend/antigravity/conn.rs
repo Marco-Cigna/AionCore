@@ -1,9 +1,8 @@
 //! `AntigravityConnection` / `AntigravitySessionBackend` — the direct-CLI
 //! backend for the `agy` CLI.
 //!
-//! Shape: ONE PROCESS PER TURN. Unlike the claude lane (a persistent process
-//! fed through a retained stdin FIFO), agy has no `--input-format`, so a turn
-//! is a complete `agy -p …` invocation that exits when the turn ends.
+//! Shape: ONE PROCESS PER TURN. Keep the launch-time hook and turn boundaries
+//! isolated. See mod.rs for the CLI version and capture sources.
 //! Continuity across turns comes from `--conversation <id>`, which agy resumes
 //! from its own on-disk store; the id arrives in the `init` frame and is kept
 //! as this session's resume anchor.
@@ -16,6 +15,7 @@
 //! - `Cancel` kills the process; the turn's own `result` frame may never
 //!   arrive, so the reader synthesizes the terminal event on exit.
 
+use crate::backend::delivery::EventSender;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +27,8 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 
 use super::argv::{ArgvInput, build_argv};
 use super::models::probe_models;
+use super::preview::Preview;
+use super::receipts::{Boundary, Receipts};
 use super::skills::skill_commands_from_dirs;
 use super::translate::Translator;
 use super::wire::parse_line;
@@ -266,7 +268,7 @@ impl BackendConnection for AntigravityConnection {
         // conversation's enabled set.
         let slash_commands = skill_commands_from_dirs(&config.init.skill_dirs);
 
-        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (event_tx, _) = EventSender::channel(EVENT_CHANNEL_CAPACITY);
         let backend = Arc::new(AntigravitySessionBackend {
             session_id,
             slash_commands,
@@ -277,6 +279,7 @@ impl BackendConnection for AntigravityConnection {
             event_tx,
             turn_gen: AtomicU64::new(0),
             anchor: Arc::new(Mutex::new(anchor)),
+            usage_boundary: Default::default(),
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_seq: AtomicU64::new(0),
@@ -318,11 +321,14 @@ pub struct AntigravitySessionBackend {
     mode_override: Arc<std::sync::RwLock<Option<String>>>,
     config: SessionConfig,
     spawner: Arc<dyn Spawner>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     turn_gen: AtomicU64,
     /// agy conversation id to resume with. Set from the first `init` frame and
     /// kept for every later turn.
     anchor: Arc<Mutex<Option<String>>>,
+    /// Scoped to this backend, taken at dispatch and restored only after a
+    /// validated result. No DB access or cross-session cache.
+    usage_boundary: std::sync::Mutex<Option<Boundary>>,
     /// The in-flight turn's process, retained so `Cancel` / `terminate` can
     /// reach it. `None` between turns — that is the normal resting state.
     current: Arc<Mutex<Option<Arc<aionui_process::ManagedProcess>>>>,
@@ -689,6 +695,7 @@ impl AntigravitySessionBackend {
             cwd: self.config.cwd.clone(),
         };
 
+        let launching = std::time::Instant::now();
         let proc = self
             .spawner
             .spawn(spec, &[], &self.session_id)
@@ -700,13 +707,22 @@ impl AntigravitySessionBackend {
         // turn never calls back and only the next spawn can pick one up.
         self.turn_started_hooked.store(!self.is_full_auto(), Ordering::SeqCst);
         self.in_flight.store(true, Ordering::SeqCst);
-        self.spawn_reader(Arc::clone(&proc), turn_gen);
+        let prior = self.usage_boundary.lock().ok().and_then(|mut state| state.take());
+        let receipts = Receipts::new(turn_gen, input.resume_conversation_id, prior);
+        self.spawn_reader(Arc::clone(&proc), turn_gen, launching, receipts);
         Ok(turn_gen)
     }
 
     /// Drain the process's stdout, translating each NDJSON line, and close the
     /// turn out when the process exits.
-    fn spawn_reader(&self, proc: Arc<aionui_process::ManagedProcess>, turn_gen: u64) {
+    fn spawn_reader(
+        &self,
+        proc: Arc<aionui_process::ManagedProcess>,
+        turn_gen: u64,
+        launching: std::time::Instant,
+        mut receipts: Receipts,
+    ) {
+        let launched_ms = launching.elapsed().as_millis() as u64;
         let backend = self.weak_self.get().cloned();
         let event_tx = self.event_tx.clone();
         let session_id = self.session_id.clone();
@@ -721,6 +737,14 @@ impl AntigravitySessionBackend {
 
             let mut translator = Translator::default();
             let mut saw_terminal = false;
+            let mut preview = Preview::configured();
+            let elapsed_ms = || launching.elapsed().as_millis() as u64;
+            let mut first_line_ms = None;
+            let mut first_delta_ms = None;
+            let mut first_preview_ms = None;
+            let mut result_ms = None;
+            let mut canonical_ms = None;
+            let mut reconciled = false;
 
             // agy corrupts multi-byte characters when it splits `text_delta`
             // (it cuts on byte boundaries, so a Chinese character straddling
@@ -733,9 +757,39 @@ impl AntigravitySessionBackend {
 
             if let Some((_stdin, stdout)) = proc.take_stdio().await {
                 let mut lines = BufReader::new(stdout).lines();
+                let mut pressure = super::super::event_pressure::EventPressure::default();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let Some(ev) = parse_line(&line) else { continue };
-                    for out in translator.translate(ev) {
+                    first_line_ms.get_or_insert_with(elapsed_ms);
+                    pressure.before_batch(&event_tx, 1).await;
+                    let Some(ev) = parse_line(&line) else {
+                        if !line.trim().is_empty() {
+                            receipts.invalidate();
+                        }
+                        continue;
+                    };
+                    if matches!(ev, super::wire::AgyEvent::Result(_)) {
+                        result_ms.get_or_insert_with(elapsed_ms);
+                    }
+                    let receipt = receipts.observe(&ev);
+                    for mut out in translator.translate(ev) {
+                        if let SessionEvent::UsageDelta { breakdown, .. } = &mut out {
+                            breakdown.attempt = receipt;
+                            reconciled |= receipt.is_some();
+                        }
+                        if matches!(out, SessionEvent::MessageDelta { .. }) {
+                            first_delta_ms.get_or_insert_with(elapsed_ms);
+                        }
+                        if !saw_terminal
+                            && let Some(preview) = &mut preview
+                            && let Some(event) = preview.observe(&out, std::time::Instant::now())
+                        {
+                            first_preview_ms.get_or_insert_with(elapsed_ms);
+                            let _ = event_tx.send(SessionEnvelope {
+                                session_id: session_id.clone(),
+                                turn_gen,
+                                event,
+                            });
+                        }
                         match out {
                             SessionEvent::MessageDelta { item_id, text } => {
                                 if text_item_id.is_empty() {
@@ -751,6 +805,7 @@ impl AntigravitySessionBackend {
                                 saw_terminal = true;
                                 if let Some(text) = final_turn_text(*is_error, result_text, &buffered_text) {
                                     text_flushed = true;
+                                    canonical_ms.get_or_insert_with(elapsed_ms);
                                     let _ = event_tx.send(SessionEnvelope {
                                         session_id: session_id.clone(),
                                         turn_gen,
@@ -842,6 +897,24 @@ impl AntigravitySessionBackend {
                 // Session dropped; nothing left to run for.
                 return;
             };
+            // These are local receipt times relative to process launch. They
+            // do not separate network, provider queueing, prefill or decode.
+            tracing::debug!(
+                launched_ms,
+                ?first_line_ms,
+                ?first_delta_ms,
+                ?first_preview_ms,
+                ?result_ms,
+                ?canonical_ms,
+                reader_ms = elapsed_ms(),
+                reconciled,
+                "antigravity local turn timings"
+            );
+            if backend.turn_gen.load(Ordering::SeqCst) == turn_gen
+                && let Ok(mut state) = backend.usage_boundary.lock()
+            {
+                *state = receipts.boundary();
+            }
             backend.settle_turn_end().await;
             let next = backend.queued.lock().await.pop_front();
             if let Some(content) = next
@@ -991,13 +1064,20 @@ impl SessionBackend for AntigravitySessionBackend {
         }
     }
 
+    fn persistence_events(&self) -> BoxStream<'static, Result<SessionEnvelope, BackendError>> {
+        self.event_tx.persistence_events()
+    }
+
     fn events(&self) -> BoxStream<'static, SessionEnvelope> {
         let rx = self.event_tx.subscribe();
         Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     Ok(env) => return Some((env, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "session event receiver lagged");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
@@ -1250,7 +1330,7 @@ mod tests {
     /// Concrete handle so the permission tests can reach the inherent methods
     /// without going through `Arc<dyn SessionBackend>`.
     async fn backend_for_permissions() -> Arc<AntigravitySessionBackend> {
-        let (event_tx, _) = broadcast::channel(16);
+        let (event_tx, _) = EventSender::channel(16);
         Arc::new(AntigravitySessionBackend {
             session_id: "conv-1".into(),
             models: Arc::new(std::sync::RwLock::new(Vec::new())),
@@ -1261,6 +1341,7 @@ mod tests {
             event_tx,
             turn_gen: AtomicU64::new(1),
             anchor: Arc::new(Mutex::new(None)),
+            usage_boundary: Default::default(),
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_seq: AtomicU64::new(0),
@@ -1382,7 +1463,7 @@ mod tests {
         mode: Option<&str>,
         hook_body: Option<&str>,
     ) -> Arc<AntigravitySessionBackend> {
-        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (event_tx, _) = EventSender::channel(EVENT_CHANNEL_CAPACITY);
         let mut cfg = config(&cwd.to_string_lossy());
         cfg.mode = mode.map(str::to_owned);
         cfg.permission_hook_body = hook_body.map(str::to_owned);
@@ -1396,6 +1477,7 @@ mod tests {
             event_tx,
             turn_gen: AtomicU64::new(0),
             anchor: Arc::new(Mutex::new(None)),
+            usage_boundary: Default::default(),
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_seq: AtomicU64::new(0),
@@ -1672,7 +1754,7 @@ mod tests {
     fn a_runtime_switch_reaches_the_next_turns_argv() {
         // agy spawns a fresh process per turn, so the mode only takes effect if
         // the override is what argv reads.
-        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (event_tx, _) = EventSender::channel(EVENT_CHANNEL_CAPACITY);
         let mut cfg = config("/tmp/ws");
         cfg.mode = Some("default".to_owned());
         let b = AntigravitySessionBackend {
@@ -1685,6 +1767,7 @@ mod tests {
             event_tx,
             turn_gen: AtomicU64::new(0),
             anchor: Arc::new(Mutex::new(None)),
+            usage_boundary: Default::default(),
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_seq: AtomicU64::new(0),
@@ -1739,7 +1822,7 @@ mod tests {
         // The catalog write-back reads capabilities() to populate the pickers;
         // if the discovered models never reach it, the model picker stays empty
         // and the user silently gets agy's default model.
-        let (event_tx, _) = broadcast::channel(16);
+        let (event_tx, _) = EventSender::channel(16);
         let backend = AntigravitySessionBackend {
             session_id: "conv-1".into(),
             models: Arc::new(std::sync::RwLock::new(vec![ModelInfo {
@@ -1760,6 +1843,7 @@ mod tests {
             event_tx,
             turn_gen: AtomicU64::new(0),
             anchor: Arc::new(Mutex::new(None)),
+            usage_boundary: Default::default(),
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_seq: AtomicU64::new(0),
@@ -1879,7 +1963,7 @@ mod tests {
 
     /// Build a backend with a known model list, bypassing the async probe.
     fn backend_with_models(models: &[&str], requested: Option<&str>) -> AntigravitySessionBackend {
-        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (event_tx, _) = EventSender::channel(EVENT_CHANNEL_CAPACITY);
         let mut cfg = config("/tmp/ws");
         cfg.model = requested.map(str::to_owned);
         AntigravitySessionBackend {
@@ -1902,6 +1986,7 @@ mod tests {
             event_tx,
             turn_gen: AtomicU64::new(0),
             anchor: Arc::new(Mutex::new(None)),
+            usage_boundary: Default::default(),
             current: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_seq: AtomicU64::new(0),

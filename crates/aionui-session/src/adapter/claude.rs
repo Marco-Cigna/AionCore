@@ -677,6 +677,20 @@ impl ClaudeAdapter {
                 // the breakdown answers "what did this turn cost", so counting every
                 // API call is the correct reading.
                 breakdown: crate::event::UsageBreakdown {
+                    attempt: usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| v.checked_add(usage.get("output_tokens")?.as_u64()?))
+                        .and_then(|v| v.checked_add(cache_creation))
+                        .and_then(|v| v.checked_add(cache_read))
+                        .map(|total_tokens| crate::event::AttemptTokens {
+                            input_tokens,
+                            output_tokens,
+                            cached_read_tokens: cache_read,
+                            cached_write_tokens: cache_creation,
+                            thought_tokens: self.turn_thought_tokens,
+                            total_tokens,
+                        }),
                     cached_read_tokens: cache_read,
                     cached_write_tokens: cache_creation,
                     thought_tokens: std::mem::take(&mut self.turn_thought_tokens),
@@ -2783,6 +2797,11 @@ mod tests {
             .expect("result emits a UsageDelta");
         assert_eq!(b.cached_read_tokens, 95_709, "per-turn cache reads");
         assert_eq!(b.cached_write_tokens, 11_972, "per-turn cache writes");
+        assert_eq!(
+            b.attempt.map(|attempt| attempt.total_tokens),
+            Some(107_974),
+            "the aggregate includes both cache buckets"
+        );
         assert_eq!(b.thought_tokens, 72, "thinking summed across the turn's calls");
 
         // The accumulator resets, or the next turn would inherit this turn's total.

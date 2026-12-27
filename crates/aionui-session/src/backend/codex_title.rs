@@ -19,11 +19,13 @@
 //! rollout file and no `session_index.jsonl` entry, so it never shows up in the
 //! user's `codex resume` picker.
 
+use crate::backend::delivery::EventSender;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(test)]
 use tokio::sync::broadcast;
 
 use crate::adapter::AgentIo;
@@ -318,13 +320,7 @@ impl TitleGen {
 
     /// Fire a title run for the just-completed successful turn. Detached: the
     /// reader must never block on a title.
-    pub(crate) fn fire(
-        self: &Arc<Self>,
-        session_id: &str,
-        result_text: &str,
-        event_tx: &broadcast::Sender<SessionEnvelope>,
-        turn_gen: u64,
-    ) {
+    pub(crate) fn fire(self: &Arc<Self>, session_id: &str, result_text: &str, event_tx: &EventSender, turn_gen: u64) {
         if !self.is_armed() {
             return;
         }
@@ -451,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fresh_latch_emits_the_generated_title() {
-        let (tx, mut rx) = broadcast::channel(16);
+        let (tx, mut rx) = EventSender::channel(16);
         let latch = Arc::new(TitleGen::new(true, scripted_source(vec![scripted_codex()])));
         latch.record_first_prompt("my login is broken");
 
@@ -505,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_latch_never_fires() {
-        let (tx, mut rx) = broadcast::channel(16);
+        let (tx, mut rx) = EventSender::channel(16);
         // fresh=false → an existing conversation; its name is already settled.
         let latch = Arc::new(TitleGen::new(false, scripted_source(vec![scripted_codex()])));
         latch.record_first_prompt("my login is broken");

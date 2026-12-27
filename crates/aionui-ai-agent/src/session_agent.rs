@@ -39,6 +39,27 @@ use aionui_realtime::EventBroadcaster;
 
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
+// Leave room for the synchronous Start, force-finish and catalog notifications.
+// Only the active turn relay participates. Idle/background observers must never
+// pin the pump, and dropping the relay must release a blocked producer.
+const RELAY_BUDGET: usize = EVENT_CHANNEL_CAPACITY - 32;
+
+pub struct RelayWindow(Arc<tokio::sync::Semaphore>);
+
+impl RelayWindow {
+    pub fn received(&self) {
+        if self.0.available_permits() < RELAY_BUDGET {
+            self.0.add_permits(1);
+        }
+    }
+}
+
+impl Drop for RelayWindow {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 // Option ids for the generic tool-approval card. `confirm()` maps the incoming
 // `data` string against these to pick the PermissionDecision; anything else is
 // treated as an AskUserQuestion answer label (Approved + `selected`).
@@ -106,6 +127,9 @@ fn reasoning_effort_option(
 /// Shared, cheaply-cloneable runtime state for a session task: the broadcast sender
 /// the translator writes and `subscribe()` reads, plus liveness bookkeeping.
 struct SessionRuntime {
+    delivery_failed: std::sync::atomic::AtomicBool,
+    relay_window: std::sync::Mutex<std::sync::Weak<tokio::sync::Semaphore>>,
+    dispatch_cancel: crate::agent_runtime::DispatchCancellation,
     tx: broadcast::Sender<AgentStreamEvent>,
     last_activity_ms: AtomicI64,
     /// Live (declared, not yet terminal) background containers — the pump's
@@ -172,6 +196,28 @@ struct CapsFallback {
 }
 
 impl SessionRuntime {
+    async fn publish(&self, event: AgentStreamEvent) {
+        let window = self.relay_window.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        // A preview is useful only during an active relay. Never wait for it
+        // or compete with a backlogged reply, approval or terminal frame.
+        if matches!(event, AgentStreamEvent::Preview { .. }) {
+            let Some(window) = window else { return };
+            if window.available_permits() > RELAY_BUDGET / 2
+                && let Ok(permit) = window.try_acquire()
+                && self.tx.send(event).is_ok()
+            {
+                permit.forget();
+            }
+            return;
+        }
+        if let Some(window) = window
+            && let Ok(permit) = window.acquire().await
+        {
+            permit.forget();
+        }
+        let _ = self.tx.send(event);
+    }
+
     fn touch(&self) {
         self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
     }
@@ -449,7 +495,35 @@ pub struct SessionAgentTask {
     prompt_dump: Option<SessionPromptDump>,
 }
 
+fn session_delivery_error() -> AgentSendError {
+    AgentSendError::new(
+        "Session delivery failed. The reply may be incomplete. Restart the session before sending another message.",
+        aionui_api_types::AgentErrorCode::AionuiInternalError,
+        aionui_api_types::AgentErrorOwnership::Aionui,
+        None,
+        false, // This attempt may have executed tools. Never auto-replay it.
+        true,
+        None,
+    )
+}
+
 impl SessionAgentTask {
+    /// A failed event pump cannot serve another turn.
+    pub fn delivery_failed(&self) -> bool {
+        self.runtime.delivery_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn prompt_context_revision(&self) -> Option<u64> {
+        self.backend.prompt_context_revision()
+    }
+
+    /// Called immediately after subscribing the sole persistence consumer.
+    pub fn open_relay_window(&self) -> RelayWindow {
+        let budget = Arc::new(tokio::sync::Semaphore::new(RELAY_BUDGET));
+        *self.runtime.relay_window.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&budget);
+        RelayWindow(budget)
+    }
+
     /// Build a task around an already-opened `SessionBackend` and start the
     /// event-translation pump. `agent_type` is `AgentType::Acp` for claude/codex
     /// (they present as the ACP family to the rest of the app).
@@ -528,6 +602,9 @@ impl SessionAgentTask {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let restored_effort = catalog_preload.restored_effort.clone();
         let runtime = Arc::new(SessionRuntime {
+            delivery_failed: Default::default(),
+            relay_window: Default::default(),
+            dispatch_cancel: Default::default(),
             tx,
             last_activity_ms: AtomicI64::new(now_ms()),
             live_background_tasks: std::sync::atomic::AtomicUsize::new(0),
@@ -542,7 +619,7 @@ impl SessionAgentTask {
         // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
         // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
         // capturing a backend Arc there would leak the child process).
-        let events = backend.events();
+        let events = backend.persistence_events();
         let task = Arc::new(Self {
             agent_type,
             conversation_id,
@@ -566,6 +643,7 @@ impl SessionAgentTask {
         task.prime_caps_fallback();
         spawn_event_pump(
             events,
+            Arc::downgrade(&task.backend),
             task.runtime.clone(),
             task.conversation_id.clone(),
             task.user_id.clone(),
@@ -677,6 +755,9 @@ impl SessionAgentTask {
     pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
         let content = self.build_prompt_blocks(&data).await;
+        if self.delivery_failed() {
+            return Err(session_delivery_error());
+        }
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
         let cmd = Command::Steer {
             content,
@@ -754,10 +835,16 @@ impl SessionAgentTask {
         tool_name: String,
         input: serde_json::Value,
     ) -> aionui_session::PermissionDecision {
+        if self.delivery_failed() {
+            return aionui_session::PermissionDecision::Denied;
+        }
         self.backend.request_external_permission(tool_name, input).await
     }
 
     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
+        if self.delivery_failed() {
+            return Vec::new();
+        }
         self.backend
             .pending_permission_requests()
             .into_iter()
@@ -1361,6 +1448,10 @@ impl IAgentTask for SessionAgentTask {
         self.runtime.live_background_tasks.load(Ordering::Relaxed)
     }
 
+    fn remember_stop(&self, turn_id: &str) {
+        self.runtime.dispatch_cancel.remember(turn_id);
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.tx.subscribe()
     }
@@ -1380,6 +1471,9 @@ impl IAgentTask for SessionAgentTask {
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.runtime.touch();
         let content = self.build_prompt_blocks(&data).await;
+        if self.delivery_failed() {
+            return Err(session_delivery_error());
+        }
         // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
         // Command::Send. No-op / best-effort — never affects the dispatch.
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
@@ -1403,6 +1497,10 @@ impl IAgentTask for SessionAgentTask {
             session_id: self.runtime.session_id(),
         }));
         self.runtime.set_status(ConversationStatus::Running);
+        if self.runtime.dispatch_cancel.matches(data.turn_id.as_deref()) {
+            self.runtime.emit_finish_once();
+            return Ok(());
+        }
         match self.backend.dispatch(cmd).await {
             Ok(_receipt) => Ok(()),
             // Dead resume anchor surfaced at DISPATCH time (codex rejected the
@@ -2615,6 +2713,7 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
     match e {
         SessionEvent::TurnStarted { .. } => "TurnStarted",
         SessionEvent::MessageDelta { .. } => "MessageDelta",
+        SessionEvent::Preview { .. } => "Preview",
         SessionEvent::ThoughtDelta { .. } => "ThoughtDelta",
         SessionEvent::ToolCall { .. } => "ToolCall",
         SessionEvent::ToolResult { .. } => "ToolResult",
@@ -2723,7 +2822,8 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
 }
 
 fn spawn_event_pump(
-    mut events: BoxStream<'static, SessionEnvelope>,
+    events: BoxStream<'static, Result<SessionEnvelope, BackendError>>,
+    backend: std::sync::Weak<dyn SessionBackend>,
     runtime: Arc<SessionRuntime>,
     conversation_id: String,
     user_id: String,
@@ -2731,8 +2831,8 @@ fn spawn_event_pump(
     broadcaster: Option<Arc<dyn EventBroadcaster>>,
 ) {
     use futures_util::StreamExt as _;
-    // The pump owns ONLY the event stream (a broadcast `Receiver` handle — see
-    // `ClaudeSessionBackend::events`), NEVER an `Arc<dyn SessionBackend>`. Holding a
+    // The pump owns only the event stream. The weak handle is upgraded
+    // exclusively during fatal teardown. Holding a
     // backend Arc here would be self-referential: the backend struct owns the
     // `event_tx` this stream subscribes to, so a backend Arc in this task would keep
     // `event_tx` alive, the stream would never see `Closed`, this loop would never
@@ -2837,6 +2937,7 @@ fn spawn_event_pump(
         // follow-up message). Gen-advance also bounds the trailing-result swallow
         // window precisely: a trailing result rides the OLD gen (FIFO stdout), the
         // next turn's frames ride the new gen.
+        let mut events = events.peekable();
         let mut last_seen_turn_gen: u64 = 0;
         // 1s heartbeat for live progress cards. A background task has NO frames
         // between task_started and its terminal notification (verified: the
@@ -2850,7 +2951,17 @@ fn spawn_event_pump(
         loop {
             let env = tokio::select! {
                 maybe_env = events.next() => match maybe_env {
-                    Some(env) => env,
+                    Some(Ok(env)) => env,
+                    Some(Err(failure)) => {
+                        runtime.delivery_failed.store(true, Ordering::Release);
+                        runtime.set_status(ConversationStatus::Finished);
+                        tracing::error!(conv_id = %conversation_id, "session event delivery failed; stopping pump without replay");
+                        // Never kill an existing owner when a duplicate registration fails.
+                        if matches!(failure, BackendError::Transport(_)) && let Some(backend) = backend.upgrade() {
+                            backend.terminate().await;
+                        }
+                        break;
+                    }
                     None => break,
                 },
                 _ = progress_tick.tick(), if !workflow_cards.is_empty() => {
@@ -2868,7 +2979,7 @@ fn spawn_event_pump(
                         // this, between turns the conversation's background stream
                         // watcher does (forward + persist). The pump no longer
                         // broadcasts directly — that produced un-persisted frames.
-                        let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+                        runtime.publish(AgentStreamEvent::WorkflowProgress(data)).await;
                     }
                     continue;
                 }
@@ -2908,6 +3019,12 @@ fn spawn_event_pump(
             // Swallow the whole envelope. `terminal_result_seen` resets on
             // turn_gen advance/TurnStarted, so a NEW turn's terminal is never
             // confused with a duplicate of the old one.
+            // Never let a stale preview reopen a settled or superseded turn.
+            if matches!(env.event, SessionEvent::Preview { .. })
+                && (terminal_result_seen || synthetic_finish_emitted || env.turn_gen != last_seen_turn_gen)
+            {
+                continue;
+            }
             if terminal_result_seen {
                 match &env.event {
                     SessionEvent::TurnResult { .. } => {
@@ -2954,20 +3071,46 @@ fn spawn_event_pump(
             if let SessionEvent::ToolOutputDelta { item_id, text } = &env.event {
                 // Streamed tool stdout is user-visible output — this turn is not blank.
                 saw_visible_output = true;
+                let first = !tool_output.contains_key(item_id);
                 let acc = tool_output.entry(item_id.clone()).or_default();
                 acc.push_str(text);
-                let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
-                    call_id: item_id.clone(),
-                    // The wire delta carries no name; use the remembered one so this
-                    // live-output frame doesn't overwrite the persisted row's name to "".
-                    name: tool_name.get(item_id).cloned().unwrap_or_default(),
-                    args: serde_json::Value::Null,
-                    status: ToolCallStatus::Running,
-                    input: None,
-                    output: Some(acc.clone()),
-                    description: None,
-                    parent_call_id: None,
-                }));
+                // Only consecutive, already-ready output for this exact call.
+                // Never wait for another chunk, skip a control frame, or delay
+                // the first visible byte. Bound work in one pump iteration.
+                if !first {
+                    use futures_util::FutureExt as _;
+                    for _ in 1..128 {
+                        let Some(Some(Ok(next))) = std::pin::Pin::new(&mut events).peek().now_or_never() else {
+                            break;
+                        };
+                        let SessionEvent::ToolOutputDelta {
+                            item_id: next_id,
+                            text: delta,
+                        } = &next.event
+                        else {
+                            break;
+                        };
+                        if next_id != item_id || next.turn_gen != env.turn_gen || next.session_id != env.session_id {
+                            break;
+                        }
+                        acc.push_str(delta);
+                        let _ = events.next().await;
+                    }
+                }
+                runtime
+                    .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                        call_id: item_id.clone(),
+                        // The wire delta carries no name; use the remembered one so this
+                        // live-output frame doesn't overwrite the persisted row's name to "".
+                        name: tool_name.get(item_id).cloned().unwrap_or_default(),
+                        args: serde_json::Value::Null,
+                        status: ToolCallStatus::Running,
+                        input: None,
+                        output: Some(acc.clone()),
+                        description: None,
+                        parent_call_id: None,
+                    }))
+                    .await;
                 continue;
             }
 
@@ -3011,11 +3154,11 @@ fn spawn_event_pump(
                             )
                         })
                         .collect();
-                    let _ = runtime
-                        .tx
-                        .send(AgentStreamEvent::AvailableCommands(AvailableCommandsEventData {
+                    runtime
+                        .publish(AgentStreamEvent::AvailableCommands(AvailableCommandsEventData {
                             commands,
-                        }));
+                        }))
+                        .await;
                 }
                 continue;
             }
@@ -3060,7 +3203,7 @@ fn spawn_event_pump(
                 // Uniform delivery: the per-turn relay consumes this in-turn; the
                 // conversation's background stream watcher consumes it between
                 // turns (forward + persist), so no pump-side broadcast bypass.
-                let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+                runtime.publish(AgentStreamEvent::WorkflowProgress(data)).await;
             }
             runtime.set_live_background_tasks(workflow_cards.len());
 
@@ -3162,23 +3305,25 @@ fn spawn_event_pump(
                                 aionui_common::now_ms(),
                                 &conversation_id,
                             ) {
-                                let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+                                runtime.publish(AgentStreamEvent::WorkflowProgress(data)).await;
                             }
                             runtime.set_live_background_tasks(workflow_cards.len());
                             // Same per-turn closure the real terminal arm performs:
                             // close every tool call left open as Canceled BEFORE the
                             // Finish (the relay stops forwarding the turn at Finish).
                             for (call_id, name) in open_tools.drain() {
-                                let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
-                                    call_id,
-                                    name,
-                                    args: serde_json::Value::Null,
-                                    status: ToolCallStatus::Canceled,
-                                    input: None,
-                                    output: None,
-                                    description: None,
-                                    parent_call_id: None,
-                                }));
+                                runtime
+                                    .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                        call_id,
+                                        name,
+                                        args: serde_json::Value::Null,
+                                        status: ToolCallStatus::Canceled,
+                                        input: None,
+                                        output: None,
+                                        description: None,
+                                        parent_call_id: None,
+                                    }))
+                                    .await;
                             }
                             tool_output.clear();
                             tool_name.clear();
@@ -3270,7 +3415,7 @@ fn spawn_event_pump(
                         aionui_common::now_ms(),
                         &conversation_id,
                     ) {
-                        let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+                        runtime.publish(AgentStreamEvent::WorkflowProgress(data)).await;
                     }
                     runtime.set_live_background_tasks(workflow_cards.len());
                     // Calls deliberately left running past this turn end (see below);
@@ -3302,16 +3447,18 @@ fn spawn_event_pump(
                             tool = %name,
                             "session-pump: closing tool call left open at turn end as canceled"
                         );
-                        let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
-                            call_id,
-                            name,
-                            args: serde_json::Value::Null,
-                            status: ToolCallStatus::Canceled,
-                            input: None,
-                            output: None,
-                            description: None,
-                            parent_call_id: None,
-                        }));
+                        runtime
+                            .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                call_id,
+                                name,
+                                args: serde_json::Value::Null,
+                                status: ToolCallStatus::Canceled,
+                                input: None,
+                                output: None,
+                                description: None,
+                                parent_call_id: None,
+                            }))
+                            .await;
                     }
                     for (call_id, name) in kept_open {
                         open_tools.insert(call_id, name);
@@ -3415,7 +3562,7 @@ fn spawn_event_pump(
                 if matches!(ev, AgentStreamEvent::Finish(_))
                     && let Some(tip) = pending_empty_turn_tip.take()
                 {
-                    let _ = runtime.tx.send(AgentStreamEvent::Tips(tip));
+                    runtime.publish(AgentStreamEvent::Tips(tip)).await;
                 }
                 // Suppress the intermediate workflow-launch Finish: the assistant's
                 // reply text already reached the frontend via MessageDelta→Text, so
@@ -3433,7 +3580,7 @@ fn spawn_event_pump(
                     // The turn now owes this Finish; the workflow drain (or a later
                     // real terminal) must settle it — see `finish_suppressed_pending`.
                     finish_suppressed_pending = true;
-                    let _ = runtime.tx.send(AgentStreamEvent::SegmentBreak);
+                    runtime.publish(AgentStreamEvent::SegmentBreak).await;
                     continue;
                 }
                 // Stamp the CLI session id onto the Finish frame, matching the ACP path
@@ -3454,7 +3601,7 @@ fn spawn_event_pump(
                     data.session_id = runtime.session_id();
                 }
                 // A send error only means no live subscribers — harmless.
-                let _ = runtime.tx.send(ev);
+                runtime.publish(ev).await;
             }
         }
 
@@ -3472,9 +3619,28 @@ fn spawn_event_pump(
             aionui_common::now_ms(),
             &conversation_id,
         ) {
-            let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
+            runtime.publish(AgentStreamEvent::WorkflowProgress(data)).await;
         }
         runtime.set_live_background_tasks(workflow_cards.len());
+        if runtime.delivery_failed.load(Ordering::Acquire) {
+            for (call_id, name) in open_tools {
+                runtime
+                    .publish(AgentStreamEvent::ToolCall(ToolCallEventData {
+                        call_id,
+                        name,
+                        args: serde_json::Value::Null,
+                        status: ToolCallStatus::Canceled,
+                        input: None,
+                        output: None,
+                        description: None,
+                        parent_call_id: None,
+                    }))
+                    .await;
+            }
+            runtime
+                .publish(AgentStreamEvent::Error(session_delivery_error().into_stream_error()))
+                .await;
+        }
     });
 }
 
@@ -3702,6 +3868,18 @@ async fn persist_context_usage(
         }
     };
     usage.insert("used".into(), serde_json::json!(used));
+    // Context survives between turns. Attempt totals never carry forward.
+    // A per-conversation revision disambiguates equal consecutive readings.
+    if let Some(attempt) = breakdown.attempt {
+        let revision = usage
+            .get("usage_revision")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default();
+        usage.insert("usage_revision".into(), serde_json::json!(revision.wrapping_add(1)));
+        usage.insert("_attempt".into(), serde_json::json!(attempt));
+    } else {
+        usage.remove("_attempt");
+    }
     if let Some(size) = context_window {
         usage.insert("size".into(), serde_json::json!(size));
     }
@@ -4259,6 +4437,7 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
         SessionEvent::BackendTurnBound { backend_turn_id } => {
             vec![AgentStreamEvent::BackendTurnBound(backend_turn_id)]
         }
+        SessionEvent::Preview { text, sequence } => vec![AgentStreamEvent::Preview { text, sequence }],
         SessionEvent::MessageDelta { text, .. } => {
             vec![AgentStreamEvent::Text(TextEventData { content: text })]
         }
@@ -5514,6 +5693,7 @@ mod translate_tests {
                 cost_usd: None,
                 context_window: Some(256_000),
                 breakdown: aionui_session::UsageBreakdown {
+                    attempt: None,
                     cached_read_tokens: 16_900,
                     cached_write_tokens: 79,
                     thought_tokens: 242,
@@ -6195,6 +6375,43 @@ mod persist_tests {
         assert_eq!(stored["size"], 1_000_000, "the context window rides along as `size`");
         assert_eq!(stored["cost"]["amount"], 0.117);
         assert_eq!(stored["cost"]["currency"], "USD");
+    }
+
+    #[tokio::test]
+    async fn attempt_totals_are_fresh_even_for_identical_context_and_never_leak_to_other_reports() {
+        let (repo, _db) = seeded_repo().await;
+        let mut report = usage(110, None, None);
+        if let SessionEvent::UsageDelta {
+            input_tokens,
+            output_tokens,
+            breakdown,
+            ..
+        } = &mut report
+        {
+            *input_tokens = 100;
+            *output_tokens = 10;
+            breakdown.cached_read_tokens = 70;
+            breakdown.attempt = Some(aionui_session::AttemptTokens {
+                input_tokens: 200,
+                output_tokens: 20,
+                cached_read_tokens: 140,
+                total_tokens: 220,
+                ..Default::default()
+            });
+        }
+        for revision in 1..=2 {
+            persist_side_effects(repo.as_ref(), "user-1", "conv-1", &report).await;
+            let stored = stored_usage(repo.as_ref()).await;
+            assert_eq!(stored["used"], 110);
+            assert_eq!(stored["_attempt"]["total_tokens"], 220);
+            assert_eq!(stored["_attempt"]["input_tokens"], 200);
+            assert_eq!(stored["usage_revision"], revision);
+            assert_eq!(stored["_meta"]["input_tokens"], 100);
+        }
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &usage(130, None, None)).await;
+        let latest = stored_usage(repo.as_ref()).await;
+        assert_eq!(latest["used"], 130);
+        assert!(latest.get("_attempt").is_none());
     }
 
     /// Writes MERGE. codex reports no cost at all and can report
@@ -6916,6 +7133,42 @@ mod pump_tests {
                 ..Capabilities::default()
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stop_before_dispatch_settles_without_prompt_and_spares_next_turn() {
+        use crate::agent_task::IAgentTask;
+        let backend = Arc::new(RecordingBackend {
+            commands: std::sync::Mutex::new(Vec::new()),
+            blocks: Capabilities::default().prompt_blocks,
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "c".into(),
+            "u".into(),
+            "/w".into(),
+            backend.clone(),
+            None,
+        );
+        let mut rx = task.subscribe();
+        task.remember_stop("first");
+        for turn in ["first", "second"] {
+            task.send_message(SendMessageData {
+                content: "test".into(),
+                msg_id: turn.into(),
+                turn_id: Some(turn.into()),
+                files: vec![],
+                inject_skills: vec![],
+            })
+            .await
+            .unwrap();
+            assert!(matches!(rx.try_recv(), Ok(AgentStreamEvent::Start(_))));
+            if turn == "first" {
+                assert!(matches!(rx.try_recv(), Ok(AgentStreamEvent::Finish(_))));
+                assert!(backend.commands.lock().unwrap().is_empty());
+            }
+        }
+        assert_eq!(backend.commands.lock().unwrap().len(), 1);
     }
 
     // Image-capable backend: an image attachment leaves the [[AION_FILES]]
@@ -9956,6 +10209,127 @@ mod pump_tests {
             task.runtime.mode_override().is_none() && task.runtime.model_override().is_none(),
             "a rejected switch must not set an optimistic override"
         );
+    }
+
+    #[tokio::test]
+    async fn preview_requires_an_active_uncongested_relay_and_is_never_actual_output() {
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "c".into(),
+            "u".into(),
+            "/w".into(),
+            Arc::new(HeldOpenScriptBackend {
+                script: vec![],
+                gate: Arc::new(tokio::sync::Notify::new()),
+            }),
+            None,
+        );
+        let mut rx = task.subscribe();
+        let mut frames = translate_event(
+            SessionEvent::Preview {
+                text: "draft".into(),
+                sequence: 1,
+            },
+            "c",
+            false,
+        );
+        let draft = frames.pop().unwrap();
+        assert!(!event_is_user_visible_output(&draft));
+        task.runtime.publish(draft.clone()).await;
+        assert!(rx.is_empty());
+        let window = task.open_relay_window();
+        for _ in 0..RELAY_BUDGET {
+            task.runtime.publish(draft.clone()).await;
+        }
+        assert_eq!(rx.len(), RELAY_BUDGET / 2);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentStreamEvent::Preview { sequence: 1, .. })
+        ));
+        window.received();
+    }
+
+    #[tokio::test]
+    async fn relay_window_bounds_the_pump_and_releases_on_detach() {
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "c".into(),
+            "u".into(),
+            "/w".into(),
+            Arc::new(HeldOpenScriptBackend {
+                script: vec![],
+                gate: Arc::new(tokio::sync::Notify::new()),
+            }),
+            None,
+        );
+        let mut rx = task.subscribe();
+        let window = task.open_relay_window();
+        let producer = task.clone();
+        let send = tokio::spawn(async move {
+            for i in 0..2048 {
+                producer
+                    .runtime
+                    .publish(AgentStreamEvent::BackendTurnBound(i.to_string()))
+                    .await;
+            }
+            producer
+                .runtime
+                .publish(AgentStreamEvent::Finish(FinishEventData::default()))
+                .await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rx.len() < RELAY_BUDGET {
+                tokio::task::yield_now().await;
+            }
+            assert!(!send.is_finished());
+            for i in 0..2048 {
+                let event = rx.recv().await.unwrap();
+                assert!(matches!(event,AgentStreamEvent::BackendTurnBound(ref text) if *text == i.to_string()));
+                window.received();
+            }
+            assert!(matches!(rx.recv().await, Ok(AgentStreamEvent::Finish(_))));
+            send.await.unwrap();
+            let producer = task.clone();
+            let waiting = tokio::spawn(async move {
+                for _ in 0..EVENT_CHANNEL_CAPACITY {
+                    producer.runtime.publish(AgentStreamEvent::SegmentBreak).await;
+                }
+            });
+            while rx.len() < RELAY_BUDGET - 1 {
+                tokio::task::yield_now().await;
+            }
+            drop(window);
+            waiting.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_output_bursts_are_cumulative_and_stop_at_every_boundary() {
+        let delta = |id: &str, text: &str| {
+            env(SessionEvent::ToolOutputDelta {
+                item_id: id.into(),
+                text: text.into(),
+            })
+        };
+        let mut script = vec![delta("a", "first")];
+        script.extend((0..1024).map(|_| delta("a", "x")));
+        script.push(delta("b", "other"));
+        script.push(delta("a", "tail"));
+        let frames = drain_script(script).await;
+        let outputs: Vec<_> = frames
+            .into_iter()
+            .filter_map(|f| match f {
+                AgentStreamEvent::ToolCall(d) => Some((d.call_id, d.output.unwrap())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outputs.len(), 11);
+        assert_eq!(outputs[0].1, "first");
+        assert_eq!(outputs[8].1, format!("first{}", "x".repeat(1024)));
+        assert_eq!(outputs[9], ("b".to_owned(), "other".to_owned()));
+        assert_eq!(outputs[10].1, format!("first{}tail", "x".repeat(1024)));
     }
 
     // codex ToolOutputDelta (streamed command stdout) must surface as tool_call

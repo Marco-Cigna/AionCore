@@ -341,15 +341,18 @@ fn subagent_input(agents: &[AgySubagent]) -> serde_json::Value {
 
 fn usage_delta(u: &AgyUsage) -> SessionEvent {
     SessionEvent::UsageDelta {
-        input_tokens: u.input_tokens,
-        output_tokens: u.output_tokens,
+        input_tokens: u.input_tokens.unwrap_or_default(),
+        output_tokens: u.output_tokens.unwrap_or_default(),
         total_tokens: u.total_tokens,
         // agy reports no cost figures.
         cost_usd: None,
         breakdown: UsageBreakdown {
-            cached_read_tokens: u.cache_read_tokens,
+            // Live readings alone carry no attempt attribution. The reader
+            // can attach a receipt only after independent boundary checks.
+            attempt: None,
+            cached_read_tokens: u.cache_read_tokens.unwrap_or_default(),
             cached_write_tokens: 0,
-            thought_tokens: u.thinking_tokens,
+            thought_tokens: u.thinking_tokens.unwrap_or_default(),
         },
         context_window: None,
     }
@@ -512,6 +515,10 @@ mod tests {
             evs.iter()
                 .any(|e| matches!(e, SessionEvent::UsageDelta { total_tokens: 12, .. }))
         );
+        assert!(evs.iter().any(|event| matches!(
+            event,
+            SessionEvent::UsageDelta { breakdown, .. } if breakdown.attempt.is_none()
+        )));
     }
 
     #[test]

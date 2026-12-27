@@ -98,6 +98,7 @@ pub(crate) fn spawn_tracked_check(
     };
 
     tokio::spawn(async move {
+        let requested = Instant::now();
         let _lock_guard = if let Some(ref resource) = request.exclusive_resource {
             let trimmed = resource.trim();
             if !trimmed.is_empty() {
@@ -113,6 +114,7 @@ pub(crate) fn spawn_tracked_check(
             None
         };
 
+        let acquired = Instant::now();
         on_start(_lock_guard.as_ref().and_then(|guard| guard.waited));
         let start = Instant::now();
         let cwd = request
@@ -139,15 +141,23 @@ pub(crate) fn spawn_tracked_check(
             );
         }
 
-        let (exit_code, timed_out) =
-            execute_shell_command(&request.command, cwd.as_deref(), request.timeout_secs, &sink).await;
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (output_tail, total_lines, build_failed) = {
+        let setup_ms = millis(start.elapsed());
+        let command = execute_shell_command(&request.command, cwd.as_deref(), request.timeout_secs, &sink).await;
+        let exit_code = command.exit_code;
+        let timed_out = command.timed_out;
+        let duration_ms = millis(start.elapsed());
+        let flush = Instant::now();
+        let (output_tail, total_lines, build_failed, captured_log_bytes) = {
             let mut log = lock_sink(&sink);
             let (tail, total) = log.finish();
-            (tail, total, log.build_failed)
+            (tail, total, log.build_failed, log.captured_bytes)
         };
 
+        // Measure through the last flush, immediately before release. Keep
+        // command text, resource names, labels and paths out of telemetry.
+        let exclusive = _lock_guard.is_some();
+        let log_flush_ms = millis(flush.elapsed());
+        let lock_held_ms = exclusive.then(|| millis(acquired.elapsed()));
         info!(
             team_id = %request.team_id,
             slot_id = %request.slot_id,
@@ -155,7 +165,19 @@ pub(crate) fn spawn_tracked_check(
             exit_code = ?exit_code,
             timed_out,
             duration_ms,
+            exclusive,
+            explicit_cwd = request.cwd.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            lock_wait_ms = millis(acquired.duration_since(requested)),
+            lock_held_ms,
+            setup_ms,
+            spawn_ms = command.spawn_ms,
+            command_ms = command.command_ms,
+            cleanup_ms = command.cleanup_ms,
+            pipe_drain_ms = command.pipe_drain_ms,
+            capture_abandoned = command.capture_abandoned,
+            log_flush_ms,
             total_lines,
+            captured_log_bytes,
             "team_run_check finished"
         );
 
@@ -216,6 +238,8 @@ struct LogSink {
     tail_limit: usize,
     build_failed: bool,
     total_lines: usize,
+    // Normalized bytes including notes and newlines, even when disk output fails.
+    captured_bytes: u64,
 }
 
 impl LogSink {
@@ -235,6 +259,7 @@ impl LogSink {
             tail_limit,
             total_lines: 0,
             build_failed: false,
+            captured_bytes: 0,
         }
     }
 
@@ -247,6 +272,7 @@ impl LogSink {
             self.file = None;
         }
         self.total_lines += 1;
+        self.captured_bytes += line.len() as u64 + 1;
         let text = String::from_utf8_lossy(line);
         // A wrapper may swallow a failing Gradle exit code before the tail rolls over.
         self.build_failed |= text.trim() == "BUILD FAILED" || text.trim().starts_with("BUILD FAILED in ");
@@ -291,11 +317,20 @@ where
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    partial.extend_from_slice(&buf[..n]);
-                    while let Some(pos) = partial.iter().position(|b| *b == b'\n') {
-                        let line: Vec<u8> = partial.drain(..=pos).collect();
-                        lock_sink(&sink).push_line(&line[..line.len() - 1]);
+                    // Only copy a line spanning multiple reads. Borrow whole
+                    // lines and keep the existing cap at the read boundary.
+                    let mut rest = &buf[..n];
+                    while let Some(end) = rest.iter().position(|&byte| byte == b'\n') {
+                        if partial.is_empty() {
+                            lock_sink(&sink).push_line(&rest[..end]);
+                        } else {
+                            partial.extend_from_slice(&rest[..end]);
+                            lock_sink(&sink).push_line(&partial);
+                            partial.clear();
+                        }
+                        rest = &rest[end + 1..];
                     }
+                    partial.extend_from_slice(rest);
                     if partial.len() > MAX_LINE_BYTES {
                         let line = std::mem::take(&mut partial);
                         lock_sink(&sink).push_line(&line);
@@ -309,14 +344,29 @@ where
     })
 }
 
-/// Runs `command` through the platform shell, streaming output into `sink`.
-/// Returns `(exit_code, timed_out)`.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Default)]
+struct CheckCommandOutcome {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    spawn_ms: u64,
+    command_ms: u64,
+    cleanup_ms: u64,
+    pipe_drain_ms: u64,
+    capture_abandoned: bool,
+}
+
+/// Runs the command through the platform shell, streaming output into the sink.
 async fn execute_shell_command(
     command: &str,
     cwd: Option<&Path>,
     timeout_secs: u64,
     sink: &Arc<Mutex<LogSink>>,
-) -> (Option<i32>, bool) {
+) -> CheckCommandOutcome {
+    let launch = Instant::now();
     let mut builder = if cfg!(windows) {
         let mut b = Builder::clean_cli("powershell.exe");
         b.args(["-NoLogo", "-NoProfile", "-Command", command]);
@@ -334,9 +384,14 @@ async fn execute_shell_command(
         Ok(child) => child,
         Err(error) => {
             lock_sink(sink).push_note(&format!("Failed to spawn check command: {error}"));
-            return (None, false);
+            return CheckCommandOutcome {
+                spawn_ms: millis(launch.elapsed()),
+                ..Default::default()
+            };
         }
     };
+    let spawn_ms = millis(launch.elapsed());
+    let running = Instant::now();
 
     let mut readers: Vec<JoinHandle<()>> = Vec::with_capacity(2);
     if let Some(out) = child.stdout.take() {
@@ -347,7 +402,10 @@ async fn execute_shell_command(
     }
 
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 3600));
-    let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+    let result = tokio::time::timeout(timeout, child.wait()).await;
+    let command_ms = millis(running.elapsed());
+    let cleanup = Instant::now();
+    let (exit_code, timed_out) = match result {
         Ok(Ok(status)) => (status.code(), false),
         Ok(Err(error)) => {
             lock_sink(sink).push_note(&format!("Failed waiting for check process: {error}"));
@@ -362,6 +420,8 @@ async fn execute_shell_command(
         }
     };
 
+    let cleanup_ms = millis(cleanup.elapsed());
+    let draining = Instant::now();
     let drain_deadline = tokio::time::Instant::now() + PIPE_DRAIN_GRACE;
     let mut capture_abandoned = false;
     for mut reader in readers {
@@ -382,7 +442,15 @@ async fn execute_shell_command(
         ));
     }
 
-    (exit_code, timed_out)
+    CheckCommandOutcome {
+        exit_code,
+        timed_out,
+        spawn_ms,
+        command_ms,
+        cleanup_ms,
+        pipe_drain_ms: millis(draining.elapsed()),
+        capture_abandoned,
+    }
 }
 
 async fn kill_tree(child: &mut tokio::process::Child) {
@@ -396,6 +464,78 @@ async fn kill_tree(child: &mut tokio::process::Child) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn output_reader_handles_split_crlf_utf8_empty_lines_and_oversized_unterminated_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check.log");
+        let sink = Arc::new(Mutex::new(LogSink::open(&path, 6)));
+        let mut bytes = vec![b'x'; 8191];
+        bytes.extend_from_slice(b"\r\n\nBUILD FAILED in 3s\nbad \xff\nlast");
+        spawn_output_reader(std::io::Cursor::new(bytes), Arc::clone(&sink))
+            .await
+            .unwrap();
+        let mut expected = vec![b'x'; 8191];
+        expected.extend_from_slice(b"\n\nBUILD FAILED in 3s\nbad \xff\nlast\n");
+        {
+            let mut log = lock_sink(&sink);
+            let (tail, count) = log.finish();
+            assert_eq!(count, 5);
+            assert!(log.build_failed);
+            assert_eq!(log.captured_bytes, expected.len() as u64);
+            assert!(tail.ends_with("\n\nBUILD FAILED in 3s\nbad \u{fffd}\nlast"));
+            assert_eq!(fs::read(&path).unwrap(), expected);
+        }
+
+        let oversized = vec![b'y'; MAX_LINE_BYTES + 8192 + 1];
+        spawn_output_reader(std::io::Cursor::new(oversized), Arc::clone(&sink))
+            .await
+            .unwrap();
+        expected.extend(std::iter::repeat_n(b'y', MAX_LINE_BYTES + 8192));
+        expected.extend_from_slice(b"\ny\n");
+        let (tail, count) = lock_sink(&sink).finish();
+        assert_eq!(count, 7);
+        assert!(tail.starts_with("... (1 earlier line(s) omitted) ..."));
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simultaneous_output_readers_keep_whole_lines_and_the_disk_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check.log");
+        let sink = Arc::new(Mutex::new(LogSink::open(&path, 10)));
+        let lines = |name: &str| (0..2000).map(|i| format!("{name}-{i}")).collect::<Vec<_>>();
+        let stdout = lines("out");
+        let stderr = lines("err");
+        let a = spawn_output_reader(std::io::Cursor::new(stdout.join("\r\n")), Arc::clone(&sink));
+        let b = spawn_output_reader(std::io::Cursor::new(stderr.join("\n")), Arc::clone(&sink));
+        a.await.unwrap();
+        b.await.unwrap();
+        let (tail, count) = lock_sink(&sink).finish();
+        let log = fs::read_to_string(&path).unwrap();
+        let rows: Vec<_> = log.lines().collect();
+        assert_eq!(count, 4000);
+        assert_eq!(rows.len(), count);
+        assert_eq!(lock_sink(&sink).captured_bytes, log.len() as u64);
+        assert_eq!(
+            rows.iter()
+                .filter(|s| s.starts_with("out-"))
+                .copied()
+                .collect::<Vec<_>>(),
+            stdout
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|s| s.starts_with("err-"))
+                .copied()
+                .collect::<Vec<_>>(),
+            stderr
+        );
+        assert_eq!(
+            tail,
+            format!("... (3990 earlier line(s) omitted) ...\n{}", rows[3990..].join("\n"))
+        );
+    }
+
     #[test]
     fn failed_subbuild_survives_tail_truncation() {
         let dir = tempfile::tempdir().unwrap();
@@ -404,6 +544,39 @@ mod tests {
         sink.push_line(b"wrapper finished");
         assert!(!sink.finish().0.contains("FAILED"));
         assert!(sink.build_failed);
+    }
+
+    #[tokio::test]
+    async fn failed_log_open_still_captures_tail_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(Mutex::new(LogSink::open(dir.path(), 1)));
+        assert!(lock_sink(&sink).open_error.is_some());
+        let bytes = b"BUILD FAILED\r\nlast";
+        spawn_output_reader(&bytes[..], Arc::clone(&sink)).await.unwrap();
+        let mut log = lock_sink(&sink);
+        assert_eq!(log.finish(), ("... (1 earlier line(s) omitted) ...\nlast".into(), 2));
+        assert!(log.build_failed);
+        assert_eq!(log.captured_bytes, b"BUILD FAILED\nlast\n".len() as u64);
+    }
+
+    #[tokio::test]
+    async fn phase_measurements_cover_execution_without_changing_result_or_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(Mutex::new(LogSink::open(&dir.path().join("check.log"), 10)));
+        let command = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 100; Write-Output measured; exit 3"
+        } else {
+            "sleep 1; echo measured; exit 3"
+        };
+        let started = Instant::now();
+        let result = execute_shell_command(command, Some(dir.path()), 10, &sink).await;
+        let measured = result.spawn_ms + result.command_ms + result.cleanup_ms + result.pipe_drain_ms;
+        assert!(measured <= millis(started.elapsed()));
+        assert!(result.command_ms >= 50);
+        assert_eq!(result.exit_code, Some(3));
+        assert!(!result.timed_out);
+        assert!(!result.capture_abandoned);
+        assert!(lock_sink(&sink).finish().0.contains("measured"));
     }
 
     #[test]
@@ -478,7 +651,7 @@ mod tests {
             "the child must be killed with the shell, not left holding the pipes: {}",
             completion.output_tail
         );
-        // The completion callback runs before the guard drops; give it a moment.
+        // The lock must be released by the time the callback is delivered.
         tokio::time::timeout(Duration::from_secs(5), async {
             while locks.is_locked("gradle") {
                 tokio::time::sleep(Duration::from_millis(20)).await;

@@ -1064,6 +1064,9 @@ pub struct TeamTurnUsageRecord {
     pub cache_read_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    /// Provider-normalized input and output for this attempt. Omitted if unverified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thought_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1080,6 +1083,9 @@ pub struct TeamTurnUsageRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TeamUsageAggregate {
     pub turns: u64,
+    /// Sum of the known attempt totals only. Never add cache buckets to this.
+    #[serde(default)]
+    pub known_tokens: u64,
     pub unknown_usage_turns: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,

@@ -69,7 +69,7 @@ pub use capability::{
     SignalSet, SlashCommandInfo, backend_supports_midturn_delivery, block_kind_name,
 };
 pub use error::SessionError;
-pub use event::UsageBreakdown;
+pub use event::{AttemptTokens, UsageBreakdown};
 pub use event::{
     CancelReason, CheckpointEntry, EventClass, ExitStatusLite, FinalizedMessage, ItemKind, MessageLifecyclePhase,
     NoticeLevel, Outcome, PermissionKind, PersistTier, PlanEntry, PlanPriority, PlanStatus, ProvisioningPhase,

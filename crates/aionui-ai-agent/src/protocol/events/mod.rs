@@ -29,6 +29,13 @@ pub enum AgentStreamEvent {
     Start(StartEventData),
     #[serde(rename = "content")]
     Text(TextEventData),
+    /// Ephemeral and scoped by the active relay. No serialization into
+    /// message history, external integrations or workflow output.
+    #[serde(skip)]
+    Preview {
+        text: String,
+        sequence: u64,
+    },
     Tips(TipsEventData),
     ToolCall(ToolCallEventData),
     AcpToolCall(AcpToolCallEventData),

@@ -159,6 +159,7 @@ impl RelayTerminal {
 /// This struct is created for each `send_message` call and runs as a
 /// background tokio task until the agent finishes or errors out.
 pub struct StreamRelay {
+    pub(crate) relay_window: Option<aionui_ai_agent::session_agent::RelayWindow>,
     conversation_id: String,
     msg_id: String,
     turn_id: String,
@@ -204,6 +205,7 @@ impl StreamRelay {
             persistence: None,
             adapter,
             complete_turn: true,
+            relay_window: None,
             defer_clean_terminal_errors: false,
             superseding_tips: SupersedingTipTotals::default(),
         }
@@ -304,6 +306,7 @@ impl StreamRelay {
         let mut send_error_done = send_error_rx.is_none();
         let mut pending_send_error: Option<AgentSendError> = None;
         let mut attempt = TurnAttemptSummary::default();
+        let mut delivery_gap = false;
 
         loop {
             let recv_result = if send_error_done {
@@ -325,7 +328,10 @@ impl StreamRelay {
                             );
                             Ok(AgentStreamEvent::Error(send_error.into_stream_error()))
                         }
-                        Err(TryRecvError::Lagged(n)) => Err(broadcast::error::RecvError::Lagged(n)),
+                        Err(TryRecvError::Lagged(n)) => {
+                            pending_send_error = Some(send_error);
+                            Err(broadcast::error::RecvError::Lagged(n))
+                        }
                     }
                 } else {
                     rx.recv().await
@@ -346,8 +352,32 @@ impl StreamRelay {
                 }
             };
 
+            // This is a gap before storage. A UI reload cannot reconstruct
+            // those bytes. Drain the real turn (including decisions) before
+            // releasing its owner, but never finalize incomplete text as OK.
+            let recv_result = if delivery_gap
+                && matches!(
+                    &recv_result,
+                    Ok(AgentStreamEvent::Finish(_)) | Err(broadcast::error::RecvError::Closed)
+                ) {
+                Ok(AgentStreamEvent::Error(ErrorEventData {
+                    message: "Some reply events were lost before saving. The reply may be incomplete.".into(),
+                    code: Some(AgentErrorCode::AionuiInternalError),
+                    ownership: None,
+                    detail: None,
+                    workspace_path: None,
+                    retryable: Some(false),
+                    feedback_recommended: None,
+                    resolution: None,
+                }))
+            } else {
+                recv_result
+            };
             match recv_result {
                 Ok(event) => {
+                    if let Some(window) = &self.relay_window {
+                        window.received();
+                    }
                     let deleting = self.is_deleting();
                     if deleting && !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
                         debug!(
@@ -372,6 +402,20 @@ impl StreamRelay {
                     }
 
                     match &event {
+                        // Dedicated live-only topic. Never feed draft text into the
+                        // message list, persistence, middleware or notification stream.
+                        AgentStreamEvent::Preview { text, sequence } => {
+                            self.broadcaster.broadcast(WebSocketMessage::new(
+                                "conversation.preview",
+                                json!({
+                                    "user_id": self.user_id,
+                                    "conversation_id": self.conversation_id,
+                                    "turn_id": self.turn_id,
+                                    "sequence": sequence,
+                                    "text": text,
+                                }),
+                            ));
+                        }
                         AgentStreamEvent::SegmentBreak => {
                             // Intra-turn soft boundary (see AgentStreamEvent::SegmentBreak):
                             // close the current text/thinking segment so the next batch of
@@ -468,13 +512,24 @@ impl StreamRelay {
                             }
 
                             let segment = active_text.get_or_insert_with(|| TextSegmentState {
+                                offset_utf16: 0,
                                 id: Self::mint_segment_msg_id(&mut used_primary_segment_msg_id, &self.msg_id),
                                 buffer: String::new(),
                                 created_at: now_ms(),
                                 record_created: false,
                                 flush_counter: 0,
                             });
-                            self.forward_to_websocket_with_msg_id(&segment.id, &event);
+                            // One payload allocation path for plain text. An HTTP snapshot
+                            // may already cover a queued WebSocket delta, so address it
+                            // within the segment in the same units as JS String.length.
+                            self.broadcast_stream_payload(json!({
+                                "conversation_id": self.conversation_id,
+                                "msg_id": segment.id,
+                                "type": "content",
+                                "data": { "content": data.content, "offset_utf16": segment.offset_utf16 },
+                                "hidden": false,
+                            }));
+                            segment.offset_utf16 += data.content.encode_utf16().count();
                             segment.buffer.push_str(&data.content);
                             full_text_buffer.push_str(&data.content);
                             segment.flush_counter += 1;
@@ -775,7 +830,16 @@ impl StreamRelay {
                     break outcome;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(lagged = n, "Stream relay lagged, some events dropped");
+                    delivery_gap = true;
+                    attempt.saw_tool_or_side_effect = true;
+                    self.broadcaster.broadcast(WebSocketMessage::new(
+                        "conversation.deliveryGap",
+                        json!({
+                            "user_id": self.user_id, "conversation_id": self.conversation_id,
+                            "turn_id": self.turn_id, "skipped": n
+                        }),
+                    ));
+                    warn!(lagged = n, "Stream relay lagged, requesting state reconciliation");
                 }
             }
         }
@@ -791,6 +855,7 @@ impl StreamRelay {
         match event {
             AgentStreamEvent::Start(_) => "Start",
             AgentStreamEvent::Text(_) => "Text",
+            AgentStreamEvent::Preview { .. } => "Preview",
             AgentStreamEvent::Tips(_) => "Tips",
             AgentStreamEvent::Thinking(_) => "Thinking",
             AgentStreamEvent::ToolCall(_) => "ToolCall",
@@ -1169,6 +1234,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_offsets_follow_utf16_positions_and_reset_for_new_segments() {
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut events = bus.subscribe();
+        let (tx, rx) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv".into(),
+            "msg".into(),
+            "turn".into(),
+            "user".into(),
+            Arc::new(RecordingRepo::new()),
+            bus,
+        );
+        for chunk in ["🪴a", "a"] {
+            tx.send(AgentStreamEvent::Text(TextEventData { content: chunk.into() }))
+                .unwrap();
+        }
+        tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+        tx.send(AgentStreamEvent::Text(TextEventData { content: "b".into() }))
+            .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        relay.consume(rx).await;
+        let mut offsets = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.name == "message.stream" && event.data["type"] == "content" {
+                assert_eq!(event.data["turn_id"], "turn");
+                assert_eq!(event.data["user_id"], "user");
+                offsets.push(event.data["data"]["offset_utf16"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(offsets, [0, 3, 0]);
+    }
+
+    #[tokio::test]
+    async fn preview_is_turn_scoped_and_never_enters_the_message_stream_or_history() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut events = bus.subscribe();
+        let (tx, rx) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv".into(),
+            "msg".into(),
+            "turn".into(),
+            "user".into(),
+            repo.clone(),
+            bus,
+        );
+        let draft = AgentStreamEvent::Preview {
+            text: "temporary".into(),
+            sequence: 1,
+        };
+        assert!(serde_json::to_string(&draft).is_err());
+        tx.send(draft).unwrap();
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "actual".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        relay.consume(rx).await;
+        let mut seen = false;
+        while let Ok(event) = events.try_recv() {
+            if event.name == "conversation.preview" {
+                assert_eq!(
+                    event.data,
+                    json!({
+                        "conversation_id":"conv","user_id":"user","turn_id":"turn","sequence":1,"text":"temporary"
+                    })
+                );
+                seen = true;
+            } else {
+                assert!(!event.data.to_string().contains("temporary"));
+            }
+        }
+        assert!(seen);
+        let history = repo.take_inserts();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].content.contains("actual"));
+        assert!(!history[0].content.contains("temporary"));
+    }
+
+    #[tokio::test]
     async fn run_text_then_finish_persists_message() {
         let repo = Arc::new(RecordingRepo::new());
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
@@ -1348,6 +1493,42 @@ mod tests {
                 .all(|(_, u)| u.name.is_none()),
             "null/blank titles must not rename"
         );
+    }
+
+    #[tokio::test]
+    async fn lagged_turn_requests_scoped_resync_and_disallows_automatic_retry() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut events = bus.subscribe();
+        let relay = StreamRelay::new("c".into(), "m".into(), "turn".into(), "owner".into(), repo, bus);
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let outcome = relay.consume(rx).await;
+        assert!(!outcome.attempt.safe_to_auto_replay());
+        assert_eq!(outcome.terminal.code(), Some(AgentErrorCode::AionuiInternalError));
+        assert_eq!(outcome.terminal.retryable(), Some(false));
+        let gap = events.try_recv().unwrap();
+        assert_eq!(gap.name, "conversation.deliveryGap");
+        assert_eq!(
+            gap.data,
+            json!({"user_id":"owner","conversation_id":"c","turn_id":"turn","skipped":1})
+        );
+    }
+
+    #[tokio::test]
+    async fn lagged_then_closed_cannot_mark_incomplete_output_as_finished() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let relay = StreamRelay::new("c".into(), "m".into(), "turn".into(), "owner".into(), repo, bus);
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+        tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+        drop(tx);
+        let outcome = relay.consume(rx).await;
+        assert_eq!(outcome.terminal.code(), Some(AgentErrorCode::AionuiInternalError));
+        assert_eq!(outcome.terminal.retryable(), Some(false));
+        assert!(!outcome.attempt.safe_to_auto_replay());
     }
 
     #[tokio::test]
@@ -2918,6 +3099,7 @@ mod tests {
             bus,
         );
         let mut active_text = Some(TextSegmentState {
+            offset_utf16: 14,
             id: "missing-segment".into(),
             buffer: "partial answer".into(),
             created_at: now_ms(),

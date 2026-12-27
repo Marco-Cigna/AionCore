@@ -229,6 +229,7 @@ impl AgentTurnStatus {
 /// Missing fields stay `None` ("unknown") when the backend does not report them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentTurnUsage {
+    pub attempt_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
@@ -259,6 +260,11 @@ pub enum AgentTurnExecutionError {
 
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
+    /// A missing revision forces a fresh snapshot for experimental field edits.
+    fn prompt_context_revision(&self, _conversation_id: &str) -> Option<u64> {
+        None
+    }
+
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError>;
 }
 

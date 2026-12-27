@@ -29,6 +29,7 @@
 //!    methods (`fs/*`, `terminal/*`, …) get an immediate `-32601` so the channel
 //!    never hangs (matches the SDK's own auto-reject of unhandled reverse RPC).
 
+use crate::backend::delivery::EventSender;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -313,7 +314,7 @@ pub struct AcpSessionBackend {
     /// Live turn epoch (bumped on dispatch(Send), read by the reader to stamp).
     turn_gen: Arc<AtomicU64>,
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     /// F-4 self-suspend controller owning the live `{reader, io}` pair. ACP CLIs/
     /// bridges are persistent (stdout never EOFs mid-session), so the reader is
     /// aborted on suspend AND on Drop (`abort_on_drop`, M5) to reap the child. When
@@ -565,7 +566,7 @@ impl AcpSessionBackend {
         let pending_perm_options = Arc::new(Mutex::new(HashMap::new()));
         let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (event_tx, _) = broadcast::channel(1024);
+        let (event_tx, _) = EventSender::channel(1024);
 
         let (stdin, stdout) = match io.take_stdio().await {
             Some((stdin, stdout)) => (Some(stdin), Some(stdout)),
@@ -883,7 +884,7 @@ struct ReaderCtx {
     stdout: Option<aionui_process::BoxedStdout>,
     io: Arc<dyn AgentIo>,
     turn_gen: Arc<AtomicU64>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     acp_session_id: Arc<Mutex<Option<String>>>,
     pending_resume_sid: Arc<Mutex<Option<String>>>,
     current_model: Arc<Mutex<Option<String>>>,
@@ -905,7 +906,7 @@ struct ReaderCtx {
 struct AcpReaderState {
     session_id: String,
     turn_gen: Arc<AtomicU64>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     acp_session_id: Arc<Mutex<Option<String>>>,
     pending_resume_sid: Arc<Mutex<Option<String>>>,
     current_model: Arc<Mutex<Option<String>>>,
@@ -1023,7 +1024,9 @@ async fn reader_task(ctx: ReaderCtx) {
     };
 
     let mut lines = BufReader::new(stdout).lines();
+    let mut pressure = super::event_pressure::EventPressure::default();
     loop {
+        pressure.before_batch(&event_tx, 1).await;
         match lines.next_line().await {
             Ok(Some(line)) => {
                 let line = line.trim();
@@ -1286,7 +1289,7 @@ async fn reader_task(ctx: ReaderCtx) {
     );
 }
 
-fn emit(tx: &broadcast::Sender<SessionEnvelope>, session_id: &str, turn_gen: u64, event: SessionEvent) {
+fn emit(tx: &EventSender, session_id: &str, turn_gen: u64, event: SessionEvent) {
     let _ = tx.send(SessionEnvelope {
         session_id: session_id.to_string(),
         turn_gen,
@@ -1308,7 +1311,7 @@ fn emit(tx: &broadcast::Sender<SessionEnvelope>, session_id: &str, turn_gen: u64
 async fn emit_connect_error(
     frame: &Value,
     io: &Arc<dyn AgentIo>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     session_id: &str,
     turn_gen: &Arc<AtomicU64>,
 ) {
@@ -1347,7 +1350,7 @@ async fn handle_open_response(
     result: &Value,
     session_id: &str,
     turn_gen: &Arc<AtomicU64>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     acp_session_id: &Arc<Mutex<Option<String>>>,
     pending_resume_sid: &Arc<Mutex<Option<String>>>,
     discovered: &Arc<std::sync::Mutex<Discovered>>,
@@ -1546,7 +1549,7 @@ async fn handle_reverse_rpc(
     frame: &Value,
     session_id: &str,
     turn_gen: &Arc<AtomicU64>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     pending_perm_options: &PendingPermOptions,
 ) {
@@ -2238,6 +2241,11 @@ fn parse_acp_tool_content(update: &Value) -> Vec<crate::event::ToolResultContent
 
 #[async_trait::async_trait]
 impl SessionBackend for AcpSessionBackend {
+    async fn terminate(&self) {
+        self.suspend.terminate().await;
+        self.pending_perm_options.lock().await.clear();
+    }
+
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
         match command {
             Command::Send { content, metadata } => {
@@ -2532,13 +2540,20 @@ impl SessionBackend for AcpSessionBackend {
         }
     }
 
+    fn persistence_events(&self) -> BoxStream<'static, Result<SessionEnvelope, BackendError>> {
+        self.event_tx.persistence_events()
+    }
+
     fn events(&self) -> BoxStream<'static, SessionEnvelope> {
         let rx = self.event_tx.subscribe();
         futures_util::stream::unfold(rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     Ok(env) => return Some((env, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "session event receiver lagged");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
@@ -2801,7 +2816,7 @@ mod tests {
         let mk = || {
             (
                 Arc::new(AtomicU64::new(1)),
-                broadcast::channel::<SessionEnvelope>(64).0,
+                EventSender::channel(64).0,
                 Arc::new(Mutex::new(None::<String>)),
                 Arc::new(StdMutex::new(Discovered::default())),
             )
@@ -3969,7 +3984,7 @@ mod tests {
     #[tokio::test]
     async fn session_load_response_binds_resume_sid_without_sessionid_in_result() {
         let tg = Arc::new(AtomicU64::new(0));
-        let (tx, mut rx) = broadcast::channel(8);
+        let (tx, mut rx) = EventSender::channel(8);
         let acp_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         // run_handshake's resume branch stashes the sid here (NOT into acp_session_id).
         let pending_resume_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some("ses_resume_me".into())));

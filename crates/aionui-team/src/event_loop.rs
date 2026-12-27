@@ -393,6 +393,11 @@ async fn execute_and_finalize(
             }
         })
     });
+    let mut content = input.first_message;
+    if is_lead && !batch.is_command && agent_backend == "codex" {
+        ctx.session
+            .revalidate_activity(&batch.batch_id, &input.conversation_id, &mut content);
+    }
     let request = AgentTurnRequest {
         team_run_id: batch.team_run_ids.first().cloned(),
         team_id: ctx.team_id.clone(),
@@ -400,7 +405,7 @@ async fn execute_and_finalize(
         role: target_role_for(input.agent_role),
         conversation_id: input.conversation_id.clone(),
         user_id: ctx.user_id.clone(),
-        content: input.first_message,
+        content,
         files,
         source: AgentTurnSource::Mailbox {
             unread_count: unread_message_ids.len(),
@@ -534,6 +539,14 @@ async fn execute_and_finalize(
     } else if outcome.status.is_success() {
         let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
         if completion.commit_result == CommitResult::Committed {
+            if !batch.is_command {
+                ctx.session
+                    .acknowledge_board(&ctx.slot_id, &batch.batch_id, &outcome.conversation_id);
+                if is_lead {
+                    ctx.session
+                        .acknowledge_activity(&batch.batch_id, &outcome.conversation_id);
+                }
+            }
             mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
         }
         (

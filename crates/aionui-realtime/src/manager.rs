@@ -160,7 +160,18 @@ impl WebSocketManager {
         }
     }
 
+    /// A bridge gap has no owner information. Send no payload or cross-user
+    /// counters. Keep healthy clients online and close only saturated queues.
+    pub fn resync_connections(&self) {
+        let ids: Vec<_> = self.connections.iter().map(|entry| *entry.key()).collect();
+        for id in ids {
+            self.send_to_or_disconnect(id, WebSocketMessage::new("realtime.deliveryGap", json!({})));
+        }
+    }
+
     /// Send a message to all connections authenticated as `user_id`.
+    /// A full connection cannot accept a gap marker. Close only that stream
+    /// so even a lost final event is observable through reconnect.
     pub fn broadcast_to_user(&self, user_id: &str, msg: WebSocketMessage<serde_json::Value>) {
         let text = match serde_json::to_string(&msg) {
             Ok(t) => t,
@@ -178,15 +189,22 @@ impl WebSocketManager {
                 continue;
             }
 
+            // A replaceable preview must never evict a reply or force a
+            // reconnect. Its own sequence lets the renderer detect a gap.
+            if msg.name == "conversation.preview" && client.tx.capacity() <= client.tx.max_capacity() / 2 {
+                continue;
+            }
             match client.tx.try_send(WsOutbound::Text(text.clone())) {
                 Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) if msg.name == "conversation.preview" => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     warn!(
                         %conn_id,
-                        user_id = %user_id,
+                        event_name = %msg.name,
                         code = RealtimeError::Backpressure.code(),
-                        "outbound channel full, user broadcast message dropped"
+                        "user broadcast queue full, closing connection to resynchronize"
                     );
+                    disconnected.push(conn_id);
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     disconnected.push(conn_id);
@@ -595,6 +613,54 @@ mod tests {
 
         // Client 1 should be removed
         assert_eq!(mgr.client_count(), 1);
+    }
+
+    #[test]
+    fn preview_drops_before_the_last_reply_slot_and_cannot_cross_owners() {
+        let manager = WebSocketManager::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        let (other, mut unrelated) = mpsc::channel(2);
+        manager.add_client_for_user("a".into(), "token".into(), tx);
+        manager.add_client_for_user("b".into(), "token".into(), other);
+        for _ in 0..4 {
+            manager.broadcast_to_user(
+                "a",
+                WebSocketMessage::new("conversation.preview", json!({"user_id":"a"})),
+            );
+        }
+        manager.broadcast_to_user("a", WebSocketMessage::new("message.stream", json!({"user_id":"a"})));
+        assert!(matches!(rx.try_recv(), Ok(WsOutbound::Text(s)) if s.contains("conversation.preview")));
+        assert!(matches!(rx.try_recv(), Ok(WsOutbound::Text(s)) if s.contains("message.stream")));
+        assert!(!rx.is_closed());
+        assert!(unrelated.try_recv().is_err());
+    }
+
+    #[test]
+    fn user_overflow_forces_only_slow_peer_to_resync_even_on_final_frame() {
+        for name in ["message.stream", "confirmation.add", "turn.completed"] {
+            let manager = WebSocketManager::new();
+            let (slow, mut stalled) = mpsc::channel(1);
+            let (fast, mut healthy) = mpsc::channel(2);
+            let (other, mut unrelated) = mpsc::channel(1);
+            manager.add_client_for_user("a".into(), "t".into(), slow);
+            manager.add_client_for_user("a".into(), "t".into(), fast);
+            manager.add_client_for_user("b".into(), "t".into(), other);
+            for event in ["message.stream", name] {
+                manager.broadcast_to_user("a", WebSocketMessage::new(event, json!({"user_id":"a"})));
+            }
+            assert_eq!(manager.client_count_for_user("a"), 1);
+            assert_eq!(manager.client_count_for_user("b"), 1);
+            assert!(unrelated.try_recv().is_err());
+            assert!(stalled.try_recv().is_ok());
+            assert!(stalled.is_closed());
+            assert!(healthy.try_recv().is_ok());
+            assert!(matches!(healthy.try_recv(), Ok(WsOutbound::Text(s)) if s.contains(name)));
+            assert!(!healthy.is_closed());
+            manager.resync_connections();
+            assert!(matches!(healthy.try_recv(), Ok(WsOutbound::Text(s)) if s.contains("realtime.deliveryGap")));
+            assert!(matches!(unrelated.try_recv(), Ok(WsOutbound::Text(s)) if !s.contains("user_id")));
+            assert!(!healthy.is_closed() && !unrelated.is_closed());
+        }
     }
 
     #[test]

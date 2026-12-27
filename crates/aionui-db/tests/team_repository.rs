@@ -1274,6 +1274,7 @@ async fn team_efficiency_settings_roundtrip_and_turn_usage_queries() {
         output_tokens: Some(350),
         cache_read_tokens: Some(9000),
         cache_write_tokens: Some(400),
+        attempt_tokens: Some(10950),
         thought_tokens: Some(100),
         context_size: Some(10950),
         context_window: Some(200_000),
@@ -1296,6 +1297,7 @@ async fn team_efficiency_settings_roundtrip_and_turn_usage_queries() {
         output_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
+        attempt_tokens: None,
         thought_tokens: None,
         context_size: None,
         context_window: None,
@@ -1316,6 +1318,8 @@ async fn team_efficiency_settings_roundtrip_and_turn_usage_queries() {
     assert_eq!(all[0].input_tokens, None);
     assert_eq!(all[1].id, "u1");
     assert_eq!(all[1].cache_read_tokens, Some(9000));
+    assert_eq!(all[1].attempt_tokens, Some(10950));
+    assert_eq!(all[0].attempt_tokens, None);
 
     // Filter by slot_id and task_id.
     let by_task = repo

@@ -14,8 +14,11 @@ mod claude_conn;
 mod cli_version;
 mod codex_conn;
 mod codex_title;
+mod codex_usage;
 mod conversation_session;
+mod delivery;
 mod descriptor;
+mod event_pressure;
 mod orchestrator;
 mod rehydrate;
 mod suspend;
@@ -89,6 +92,18 @@ pub trait SessionBackend: Send + Sync {
     /// event}`. A process crash flows OUT as `Detached{exit}` (no `wait_for_exit`
     /// on the trait). The orchestrator unwraps `.event` before `step()`.
     fn events(&self) -> BoxStream<'static, SessionEnvelope>;
+
+    /// The single durable consumer subscribes synchronously, before dispatch.
+    /// A failure is terminal and must never be treated as a successful turn or retried.
+    fn persistence_events(&self) -> BoxStream<'static, Result<SessionEnvelope, BackendError>> {
+        Box::pin(futures_util::StreamExt::map(self.events(), Ok))
+    }
+
+    /// Process-local identity of a usable prompt context. Unknown backends
+    /// cannot opt into field-level team updates.
+    fn prompt_context_revision(&self) -> Option<u64> {
+        None
+    }
 
     /// Read-once capability snapshot (gates UI affordances + dispatch). Immutable
     /// within a session; reconnect mints a NEW handle with a fresh snapshot.

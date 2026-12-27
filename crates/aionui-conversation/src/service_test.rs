@@ -2029,7 +2029,16 @@ async fn create_rejects_unavailable_workspace_with_trailing_whitespace_in_reques
     std::fs::create_dir(&dir).unwrap();
     let workspace = dir.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
+    // Use a verbatim prefix on Windows so a literal trailing space does
+    // not alias the existing directory under ordinary Win32 normalization.
+    #[cfg(windows)]
+    let workspace = std::fs::canonicalize(workspace).unwrap();
     let workspace_with_trailing_space = format!("{} ", workspace.to_string_lossy());
+    assert!(
+        !std::path::Path::new(&workspace_with_trailing_space)
+            .try_exists()
+            .unwrap()
+    );
 
     let req: CreateConversationRequest = serde_json::from_value(json!({
         "type": "acp",

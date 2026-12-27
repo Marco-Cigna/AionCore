@@ -348,6 +348,11 @@ impl AcpAgentManager {
         // Scope stderr classification to this prompt so stale lines from an
         // earlier turn cannot override a later benign empty turn.
         self.process.clear_stderr().await;
+        if self.runtime.dispatch_cancel.matches(data.turn_id.as_deref()) {
+            return Ok(PromptOutcome::Cancelled {
+                session_id: sid.to_owned(),
+            });
+        }
 
         let prompt_response = self
             .protocol

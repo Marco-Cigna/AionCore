@@ -896,6 +896,204 @@ async fn get_message_by_msg_id_triple() {
     assert!(not_found.is_none());
 }
 
+async fn legacy_lookup(db: &aionui_db::Database, conv: &str, key: &str, kind: &str) -> Option<MessageRow> {
+    sqlx::query_as(
+        "SELECT m.* FROM messages m \
+         INNER JOIN conversations c ON c.id = m.conversation_id \
+         WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?",
+    )
+    .bind(USER_ID)
+    .bind(conv)
+    .bind(key)
+    .bind(kind)
+    .fetch_optional(db.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn get_message_by_msg_id_keeps_legacy_selection_and_scope_with_or_without_index() {
+    let (repo, db) = setup().await;
+    create_user_2(&db).await;
+    let a = make_conversation("dup");
+    let b = make_conversation("other");
+    repo.create(&a).await.unwrap();
+    repo.create(&b).await.unwrap();
+    // Insertion order deliberately differs from descending creation order.
+    for (i, (conv, id, kind)) in [
+        (&a, Some("dup"), "text"),
+        (&a, Some("dup"), "text"),
+        (&a, Some("dup"), "tips"),
+        (&a, None, "text"),
+        (&a, Some("001"), "text"),
+        (&b, Some("dup"), "text"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut message = make_message(&conv.id, &format!("row {i}"));
+        message.created_at = i as i64;
+        message.status = match i {
+            0 => Some("pending".into()),
+            4 => None,
+            _ => Some("finish".into()),
+        };
+        message.msg_id = id.map(str::to_owned);
+        message.r#type = kind.into();
+        repo.insert_message(USER_ID, &message).await.unwrap();
+    }
+    for indexed in [true, false] {
+        if !indexed {
+            sqlx::query("DROP INDEX idx_messages_msg_id")
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        for (id, kind, exists) in [
+            ("dup", "text", true),
+            ("dup", "tips", true),
+            ("dup", "tool_call", false),
+            ("", "text", false),
+            ("001", "text", true),
+            ("1", "text", false),
+        ] {
+            let expected = legacy_lookup(&db, &a.id, id, kind).await;
+            assert_eq!(expected.is_some(), exists);
+            if kind == "text" {
+                assert_eq!(
+                    repo.text_receipt_status(USER_ID, &a.id, id).await.unwrap(),
+                    expected.as_ref().and_then(|m| m.status.clone())
+                );
+                assert_eq!(repo.text_receipt_status("user_2", &a.id, id).await.unwrap(), None);
+            }
+            let actual = repo.get_message_by_msg_id(USER_ID, &a.id, id, kind).await.unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                repo.find_message_key(USER_ID, &a.id, id, kind).await.unwrap(),
+                expected.as_ref().and_then(|row| row.msg_id.clone())
+            );
+            assert_eq!(repo.find_message_key("user_2", &a.id, id, kind).await.unwrap(), None);
+            assert_eq!(
+                repo.get_message_by_msg_id("user_2", &a.id, id, kind).await.unwrap(),
+                None
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn find_message_key_checks_owner_conversation_type_and_absent_index() {
+    let (repo, db) = setup().await;
+    create_user_2(&db).await;
+    let a = make_conversation("a");
+    let b = make_conversation("b");
+    repo.create(&a).await.unwrap();
+    repo.create(&b).await.unwrap();
+    for kind in ["text", "tool_call"] {
+        let mut m = make_message(&a.id, "unused");
+        m.msg_id = Some(kind.into());
+        m.r#type = kind.into();
+        // Malformed JSON is still a String in the legacy row reader.
+        m.content = "{".into();
+        repo.insert_message(USER_ID, &m).await.unwrap();
+    }
+    for indexed in [true, false] {
+        if !indexed {
+            sqlx::query("DROP INDEX idx_messages_msg_id")
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        for kind in ["text", "tool_call"] {
+            let key = repo.find_message_key(USER_ID, &a.id, kind, kind).await.unwrap();
+            assert_eq!(key.as_deref(), Some(kind));
+            assert_eq!(repo.find_message_key("user_2", &a.id, kind, kind).await.unwrap(), None);
+            assert_eq!(repo.find_message_key(USER_ID, &b.id, kind, kind).await.unwrap(), None);
+            assert_eq!(repo.find_message_key(USER_ID, &a.id, kind, "tips").await.unwrap(), None);
+            assert_eq!(repo.find_message_key(USER_ID, &a.id, "miss", kind).await.unwrap(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn find_message_key_preserves_decode_and_connection_errors() {
+    let (repo, db) = setup().await;
+    let a = make_conversation("bad");
+    repo.create(&a).await.unwrap();
+    let mut m = make_message(&a.id, "old");
+    m.msg_id = Some("bad".into());
+    repo.insert_message(USER_ID, &m).await.unwrap();
+    sqlx::query("UPDATE messages SET content = x'ff' WHERE id = ?")
+        .bind(&m.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let expected = repo
+        .get_message_by_msg_id(USER_ID, &a.id, "bad", "text")
+        .await
+        .unwrap_err();
+    let actual = repo.find_message_key(USER_ID, &a.id, "bad", "text").await.unwrap_err();
+    assert!(matches!(actual, DbError::Query(sqlx::Error::ColumnDecode { .. })));
+    assert_eq!(actual.to_string(), expected.to_string());
+    assert_eq!(
+        repo.find_message_key("user_2", &a.id, "bad", "text").await.unwrap(),
+        None
+    );
+    db.pool().close().await;
+    assert!(matches!(
+        repo.find_message_key(USER_ID, &a.id, "bad", "text").await,
+        Err(DbError::Query(sqlx::Error::PoolClosed))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "manual paired SQLx benchmark"]
+async fn benchmark_message_lookup() {
+    let (repo, db) = setup().await;
+    let conv = make_conversation("benchmark");
+    repo.create(&conv).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<24000)
+         INSERT INTO messages (id, conversation_id, msg_id, type, content, created_at)
+         SELECT 'id'||x, ?, 'key'||x, CASE WHEN x%2=0 THEN 'text' ELSE 'tool_call' END,
+                printf('%0512d',x), x FROM n",
+    )
+    .bind(&conv.id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for (kind, id) in [
+        ("text", "absent"),
+        ("tool_call", "absent"),
+        ("text", "key2"),
+        ("text", "key24000"),
+    ] {
+        let expected = legacy_lookup(&db, &conv.id, id, kind).await;
+        assert_eq!(expected.is_some(), id != "absent");
+        let mut timings = [Vec::new(), Vec::new()];
+        for run in 0..23 {
+            for arm in [run % 2, 1 - run % 2] {
+                let start = std::time::Instant::now();
+                let actual = if arm == 0 {
+                    legacy_lookup(&db, &conv.id, id, kind).await
+                } else {
+                    repo.get_message_by_msg_id(USER_ID, &conv.id, id, kind).await.unwrap()
+                };
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(actual, expected);
+                if run >= 2 {
+                    timings[arm].push(elapsed);
+                }
+            }
+        }
+        let quantiles = timings.map(|mut samples| {
+            samples.sort_unstable();
+            (samples[10], samples[19])
+        });
+        eprintln!("{kind} {id} legacy / indexed (p50,p95 us): {quantiles:?}");
+    }
+}
+
 // ── Message search ──────────────────────────────────────────────────
 
 #[tokio::test]

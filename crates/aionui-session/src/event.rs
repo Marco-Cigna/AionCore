@@ -17,16 +17,24 @@
 /// `AdapterSpecific.payload` is an opaque escape hatch this contract does NOT
 /// promise total equality over; `assert_eq!` only needs `PartialEq`. Deriving
 /// fewer traits than available is always legal ⇒ the shape compiles as-is.
-/// Per-turn token counters for the usage indicator's detail line
-/// ("input · output · cache read · thinking"). Every field is a per-turn total,
-/// NOT a running context figure — `UsageDelta.total_tokens` carries occupancy.
-///
-/// Both direct backends report all of it (live-verified): claude via
-/// `result.usage` plus the `thinking_tokens` summed off each `message_delta`,
-/// codex via `tokenUsage.last`. Backends that report none leave it zeroed, and
-/// the renderer then omits the line entirely.
+/// Provider-normalized work across the requests belonging to a single attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttemptTokens {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cached_write_tokens: u64,
+    pub thought_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Preserve the provider's live detail fields. A separate receipt records the
+/// work performed so far without changing how live consumers count a report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsageBreakdown {
+    /// Context-only and unverified backends have no attempt receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AttemptTokens>,
     /// Cache HITS — tokens read from an existing prefix cache.
     pub cached_read_tokens: u64,
     /// Cache WRITES — tokens newly committed to the cache this turn.
@@ -40,7 +48,7 @@ impl UsageBreakdown {
     /// from "this backend tells us nothing", so it is omitted rather than rendered
     /// as a row of zeros.
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        self.cached_read_tokens == 0 && self.cached_write_tokens == 0 && self.thought_tokens == 0
     }
 }
 
@@ -71,6 +79,10 @@ pub enum SessionEvent {
     // ---- data events (adapter framing+parse output) ----
     /// assistant content block type="text". Non-empty = substantive (C5).
     MessageDelta { item_id: String, text: String },
+    /// Replaceable preview only. Empty text clears it. Never fold into the
+    /// assistant reply, persist as output or serialize into replay history.
+    #[serde(skip)]
+    Preview { text: String, sequence: u64 },
     /// assistant content block type="thinking". NOT substantive (C5).
     ThoughtDelta { item_id: String, text: String },
     /// assistant content block type="tool_use". tool_use_id demux key is
@@ -955,6 +967,7 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         | BackendSuspended => EventClass::OrchestrationLowered,
         // backend-produced (self-describing; PERSISTED — tier decided separately, §7.2)
         MessageDelta { .. }
+        | Preview { .. }
         | ThoughtDelta { .. }
         | ToolCall { .. }
         | ToolResult { .. }
@@ -1008,6 +1021,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
     match classify(event) {
         EventClass::OrchestrationLowered => PersistTier::Ephemeral,
         EventClass::BackendProduced => match event {
+            Preview { .. } => PersistTier::Ephemeral,
             MessageDelta { .. } | ThoughtDelta { .. } => PersistTier::Ephemeral, // deltas folded → MessageFinalized
             // live tool-output / turn-diff streams: never persisted — the durable
             // record is the completed ToolResult (full aggregatedOutput / per-file diff).
@@ -1216,6 +1230,15 @@ mod additive_tests {
                 SessionEvent::MessageDelta {
                     item_id: "i".into(),
                     text: "t".into(),
+                },
+                BackendProduced,
+                Ephemeral,
+            ),
+            (
+                "Preview",
+                SessionEvent::Preview {
+                    text: "draft".into(),
+                    sequence: 1,
                 },
                 BackendProduced,
                 Ephemeral,
@@ -1487,14 +1510,14 @@ mod additive_tests {
             ),
         ];
 
-        // Tripwire: every SessionEvent variant must appear. 34 variants today
-        // (7 orchestration-lowered + 27 backend-produced, incl. Notice +
+        // Tripwire: every SessionEvent variant must appear. 35 variants today
+        // (7 orchestration-lowered + 28 backend-produced, incl. Notice + Preview +
         // ToolOutputDelta + TurnDiffUpdated + SessionInfo + SessionTitle +
         // MessageLifecycle); AdapterSpecific appears twice for its raw-timing
-        // vs structured split → 35 rows. A new variant trips.
+        // vs structured split → 36 rows. A new variant trips.
         assert_eq!(
             table.len(),
-            35,
+            36,
             "every SessionEvent variant (+ the AdapterSpecific timing split) must be routed here"
         );
 

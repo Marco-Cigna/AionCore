@@ -378,6 +378,10 @@ impl IAgentTask for AionrsAgentManager {
         self.runtime.last_activity_at()
     }
 
+    fn remember_stop(&self, turn_id: &str) {
+        self.runtime.dispatch_cancel.remember(turn_id);
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.subscribe()
     }
@@ -391,7 +395,15 @@ impl IAgentTask for AionrsAgentManager {
             "Aionrs send_message started"
         );
         self.runtime.bump_activity();
+        // Register before publishing Running. notify_waiters can otherwise
+        // arrive while preparing attachments or waiting for the engine lock.
+        let stop = self.cancel_notify.notified();
         self.runtime.reset_for_new_turn(ConversationStatus::Running);
+        if self.runtime.dispatch_cancel.matches(data.turn_id.as_deref()) {
+            self.runtime.emit_finish(None);
+            self.turn_finished_notify.notify_waiters();
+            return Ok(());
+        }
         self.dump_aionrs_final_input(&data);
 
         // Keep attachment paths in the provider-independent history. Images
@@ -424,8 +436,8 @@ impl IAgentTask for AionrsAgentManager {
         engine.set_next_turn_id(Some(turn_anchor));
 
         let result = tokio::select! {
-            res = engine.run_with_blocks(content_blocks, &data.msg_id) => Some(res),
-            _ = self.cancel_notify.notified() => {
+            biased;
+            _ = stop => {
                 info!(
                     conversation_id = %self.runtime.conversation_id(),
                     "Aionrs engine.run() cancelled by stop signal"
@@ -433,6 +445,7 @@ impl IAgentTask for AionrsAgentManager {
                 engine.abort_current_turn("Tool execution canceled by user");
                 None
             }
+            res = engine.run_with_blocks(content_blocks, &data.msg_id) => Some(res),
         };
 
         let elapsed_ms = now_ms() - started_at;

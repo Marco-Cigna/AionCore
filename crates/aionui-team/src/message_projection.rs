@@ -146,6 +146,18 @@ pub trait TeamProjectionMessageStore: Send + Sync {
         msg_type: &str,
     ) -> Result<Option<MessageRow>, TeamError>;
 
+    async fn find_projected_message_key(
+        &self,
+        conversation_id: &str,
+        msg_id: &str,
+        msg_type: &str,
+    ) -> Result<Option<String>, TeamError> {
+        Ok(self
+            .find_projected_message(conversation_id, msg_id, msg_type)
+            .await?
+            .map(|row| row.msg_id.unwrap_or(row.id)))
+    }
+
     async fn insert_projected_message(&self, row: &MessageRow) -> Result<(), TeamError>;
 }
 
@@ -181,12 +193,11 @@ where
             .unwrap_or_else(|| self.store.mint_message_id());
 
         if request.dedupe_key.is_some()
-            && let Some(existing) = self
+            && let Some(existing_msg_id) = self
                 .store
-                .find_projected_message(&request.conversation_id, &msg_id, TEXT_MESSAGE_TYPE)
+                .find_projected_message_key(&request.conversation_id, &msg_id, TEXT_MESSAGE_TYPE)
                 .await?
         {
-            let existing_msg_id = existing.msg_id.unwrap_or(existing.id);
             info!(
                 team_id = %request.team_id,
                 slot_id = %request.slot_id,

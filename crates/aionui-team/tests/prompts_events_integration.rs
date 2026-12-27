@@ -195,6 +195,61 @@ async fn projection_inserts_user_visible_bubble_with_stripped_system_notes() {
 }
 
 #[tokio::test]
+async fn projection_uses_only_the_scoped_key_and_does_not_insert_after_a_lookup_error() {
+    struct KeyOnly;
+
+    #[async_trait]
+    impl TeamProjectionMessageStore for KeyOnly {
+        fn mint_message_id(&self) -> String {
+            panic!("dedupe keys are already assigned")
+        }
+
+        async fn find_projected_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<MessageRow>, aionui_team::TeamError> {
+            panic!("duplicate projection must not fetch a body")
+        }
+
+        async fn find_projected_message_key(
+            &self,
+            conversation_id: &str,
+            key: &str,
+            kind: &str,
+        ) -> Result<Option<String>, aionui_team::TeamError> {
+            assert_eq!(kind, "text");
+            assert_eq!(key, format!("team:t:mailbox:m:conversation:{conversation_id}"));
+            if conversation_id == "owned" {
+                Ok(Some(key.into()))
+            } else {
+                Err(aionui_team::TeamError::Forbidden("unowned conversation".into()))
+            }
+        }
+
+        async fn insert_projected_message(&self, _: &MessageRow) -> Result<(), aionui_team::TeamError> {
+            panic!("a duplicate or rejected key must never cause an insert")
+        }
+    }
+
+    let bus = Arc::new(RecordingBroadcaster::new());
+    let projection = TeamMessageProjection::new(Arc::new(KeyOnly), bus.clone());
+    let request = |conv: &str| TeamProjectionRequest::team_system_visible("u", "t", "s", conv, "content", "m");
+    assert_eq!(
+        projection.project(request("owned")).await.unwrap(),
+        ProjectedTeamMessage::AlreadyProjected {
+            msg_id: "team:t:mailbox:m:conversation:owned".into()
+        }
+    );
+    assert!(matches!(
+        projection.project(request("other")).await,
+        Err(aionui_team::TeamError::Forbidden(reason)) if reason == "unowned conversation"
+    ));
+    assert!(bus.events().is_empty());
+}
+
+#[tokio::test]
 async fn projection_dedupes_teammate_mirror_and_broadcasts_persisted_msg_id() {
     let store = Arc::new(RecordingProjectionStore::default());
     let bc = Arc::new(RecordingBroadcaster::new());

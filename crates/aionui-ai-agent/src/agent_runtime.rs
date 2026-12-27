@@ -19,8 +19,24 @@ use aionui_common::{ConversationStatus, TimestampMs, now_ms};
 
 use crate::protocol::events::{AgentStreamEvent, ErrorEventData, FinishEventData};
 
+/// Keep only the last turn-scoped cancellation. Turn IDs are unique, including
+/// when the same agent is reused. Reading a match must also block continuations.
+#[derive(Clone, Default)]
+pub(crate) struct DispatchCancellation(Arc<RwLock<Option<String>>>);
+
+impl DispatchCancellation {
+    pub(crate) fn remember(&self, turn: &str) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(turn.to_owned());
+    }
+
+    pub(crate) fn matches(&self, turn: Option<&str>) -> bool {
+        turn.is_some() && self.0.read().unwrap_or_else(|e| e.into_inner()).as_deref() == turn
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentRuntime {
+    pub(crate) dispatch_cancel: DispatchCancellation,
     conversation_id: Arc<str>,
     workspace: Arc<str>,
     status: Arc<RwLock<Option<ConversationStatus>>>,
@@ -37,6 +53,7 @@ impl AgentRuntime {
     pub fn new(conversation_id: impl Into<String>, workspace: impl Into<String>, channel_capacity: usize) -> Self {
         let (event_tx, _) = broadcast::channel(channel_capacity);
         Self {
+            dispatch_cancel: DispatchCancellation::default(),
             conversation_id: Arc::from(conversation_id.into()),
             workspace: Arc::from(workspace.into()),
             status: Arc::new(RwLock::new(None)),

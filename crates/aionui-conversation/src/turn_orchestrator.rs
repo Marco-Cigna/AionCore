@@ -280,7 +280,7 @@ impl ConversationTurnOrchestrator {
                 && agent.agent_type() == AgentType::Acp
                 && lifecycle == RuntimeLifecycleState::Active
                 && aggregate_summary.safe_to_auto_replay();
-            let relay = StreamRelay::new(
+            let mut relay = StreamRelay::new(
                 input.conv_id.clone(),
                 msg_id,
                 input.turn_id.clone(),
@@ -300,6 +300,9 @@ impl ConversationTurnOrchestrator {
             .with_superseding_tip_totals(input.superseding_tips.clone());
 
             let rx = agent.subscribe();
+            if let AgentInstance::Session(task) = &agent {
+                relay.relay_window = Some(task.open_relay_window());
+            }
             if let Some(mode) = input
                 .required_runtime_mode
                 .as_deref()

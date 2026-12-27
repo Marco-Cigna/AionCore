@@ -47,6 +47,7 @@ pub struct TeamTurnUsageRow {
     pub output_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
+    pub attempt_tokens: Option<i64>,
     pub thought_tokens: Option<i64>,
     pub context_size: Option<i64>,
     pub context_window: Option<i64>,

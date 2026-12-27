@@ -492,20 +492,18 @@ mod tests {
         // process on the machine, which made this test flaky.
         let dir = tempfile::TempDir::new().unwrap();
         let reg = TerminalRegistry::new("conv-t", Some(dir.path().to_path_buf()));
-        let id = reg.create(params("pwd", &[])).await.unwrap();
+        #[cfg(windows)]
+        let request = params("cmd.exe", &["/D", "/C", "cd"]);
+        #[cfg(not(windows))]
+        let request = params("pwd", &[]);
+        let id = reg.create(request).await.unwrap();
         reg.wait_for_exit(&id).await.unwrap();
-        // `pwd` prints the resolved path (on macOS temp_dir lives under
-        // /var -> /private/var), so compare against the canonicalized full path
-        // rather than only the trailing directory name.
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let expected = canonical.to_str().unwrap();
-        let snap = wait_for_output_contains(&reg, &id, expected).await;
-        assert_eq!(
-            snap.output.trim(),
-            expected,
-            "pwd should report the default cwd; output: {}",
-            snap.output
-        );
+        // The last component is just the drain barrier. Compare the entire
+        // canonical path even when the child prints a non-verbatim name.
+        let leaf = dir.path().file_name().unwrap().to_str().unwrap();
+        let snap = wait_for_output_contains(&reg, &id, leaf).await;
+        let actual = std::fs::canonicalize(snap.output.trim_end_matches(['\r', '\n'])).unwrap();
+        assert_eq!(actual, std::fs::canonicalize(dir.path()).unwrap());
     }
 
     #[tokio::test]

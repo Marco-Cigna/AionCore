@@ -1,9 +1,9 @@
 //! Antigravity (`agy` CLI) direct-CLI backend.
 //!
-//! Process model: ONE agy process per turn. agy has no `--input-format` (its
-//! flag set is validated by Go's `flag` package, so an unknown flag is a hard
-//! error — verified), which rules out the persistent-stdin FIFO shape the
-//! claude lane uses. Multi-turn continuity comes from `--conversation <id>`,
+//! Process model: ONE agy process per turn. Version 1.6.4 advertises
+//! `--input-format stream-json` (verified: %LOCALAPPDATA%/agy/bin/agy.exe --help).
+//! This does not establish multi-turn approval or cancellation isolation.
+//! Multi-turn continuity comes from `--conversation <id>`,
 //! which agy resumes from its own on-disk conversation store.
 //!
 //! Wire shapes here are verified against captured samples in
@@ -17,6 +17,8 @@ pub(crate) const CODE_STEPS_FAILED: &str = "ANTIGRAVITY_STEPS_FAILED";
 
 mod conn;
 mod models;
+mod preview;
+mod receipts;
 mod skills;
 mod translate;
 mod wire;

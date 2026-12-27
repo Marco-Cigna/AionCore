@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DbError;
 use crate::models::{
-    ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationRow, MessageRow,
-    UpsertConversationAssistantSnapshotParams,
+    AssistantSnapshotIdentityRow, ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationRow,
+    MessageRow, UpsertConversationAssistantSnapshotParams,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +123,21 @@ pub trait IConversationRepository: Send + Sync {
         _conversation_id: &str,
     ) -> Result<Option<ConversationAssistantSnapshotRow>, DbError> {
         Ok(None)
+    }
+
+    /// Return only visible snapshots. The order is independent of the page order.
+    async fn assistant_snapshot_identities(
+        &self,
+        user_id: &str,
+        conversation_ids: &[&str],
+    ) -> Result<Vec<AssistantSnapshotIdentityRow>, DbError> {
+        let mut rows = Vec::new();
+        for id in conversation_ids {
+            if let Some(row) = self.get_assistant_snapshot(user_id, id).await? {
+                rows.push(row.into());
+            }
+        }
+        Ok(rows)
     }
 
     /// Inserts or updates a persisted assistant snapshot for a conversation.
@@ -278,6 +293,29 @@ pub trait IConversationRepository: Send + Sync {
         msg_id: &str,
         msg_type: &str,
     ) -> Result<Option<MessageRow>, DbError>;
+
+    /// Owner-scoped key for deduplication and existence checks. Callers that
+    /// consume the selected payload must use get_message_by_msg_id instead.
+    async fn find_message_key(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        msg_id: &str,
+        msg_type: &str,
+    ) -> Result<Option<String>, DbError> {
+        Ok(self
+            .get_message_by_msg_id(user_id, conv_id, msg_id, msg_type)
+            .await?
+            .map(|row| row.msg_id.unwrap_or(row.id)))
+    }
+
+    /// Status of a just-submitted text row. Receipt handling needs no body.
+    async fn text_receipt_status(&self, user_id: &str, conv_id: &str, msg_id: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .get_message_by_msg_id(user_id, conv_id, msg_id, "text")
+            .await?
+            .and_then(|row| row.status))
+    }
 
     /// Lists stale assistant-side runtime messages that were left in a
     /// non-terminal state by a previous process.

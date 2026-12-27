@@ -7,6 +7,41 @@ use aionui_db::models::TeamTurnUsageRow;
 
 use crate::types::TeamAgent;
 
+/// Validate the provider's attempt scope before adding a row to team, task or
+/// member totals. Historical Codex snapshots and Antigravity intervals cannot
+/// establish a complete attempt. Context and costs remain independently useful.
+pub(crate) fn attempt_tokens(row: &TeamTurnUsageRow) -> Option<u64> {
+    let input = u64::try_from(row.input_tokens?).ok()?;
+    let output = u64::try_from(row.output_tokens?).ok()?;
+    let billed = input.checked_add(output)?;
+    match row.backend.as_str() {
+        "codex" => {
+            // See codex_conn.rs::live_token_usage_maps_last_as_occupancy_and_drops_the_window.
+            // Cache reads are already in input. Do not infer work from an old final snapshot.
+            let total = u64::try_from(row.attempt_tokens?).ok()?;
+            let reads = u64::try_from(row.cache_read_tokens.unwrap_or_default()).ok()?;
+            (total == billed && reads <= input).then_some(total)
+        }
+        "antigravity" => {
+            // Only receipts reconciled by backend/antigravity/receipts.rs.
+            // The provider's explicit total must balance input + output.
+            let total = u64::try_from(row.attempt_tokens?).ok()?;
+            (total > 0 && total == billed).then_some(total)
+        }
+        "claude" => {
+            // adapter/claude.rs emits the result aggregate with disjoint cache
+            // buckets. Before the new column, zero cache buckets were omitted.
+            let total = billed
+                .checked_add(u64::try_from(row.cache_read_tokens.unwrap_or_default()).ok()?)?
+                .checked_add(u64::try_from(row.cache_write_tokens.unwrap_or_default()).ok()?)?;
+            row.attempt_tokens
+                .is_none_or(|v| u64::try_from(v) == Ok(total))
+                .then_some(total)
+        }
+        _ => None,
+    }
+}
+
 /// Convert a DB row into its API record representation.
 pub fn row_to_record(row: &TeamTurnUsageRow) -> TeamTurnUsageRecord {
     TeamTurnUsageRecord {
@@ -20,6 +55,7 @@ pub fn row_to_record(row: &TeamTurnUsageRow) -> TeamTurnUsageRecord {
         backend: row.backend.clone(),
         model: row.model.clone(),
         status: row.status.clone(),
+        attempt_tokens: attempt_tokens(row),
         input_tokens: row.input_tokens.and_then(|v| u64::try_from(v).ok()),
         output_tokens: row.output_tokens.and_then(|v| u64::try_from(v).ok()),
         cache_read_tokens: row.cache_read_tokens.and_then(|v| u64::try_from(v).ok()),
@@ -36,6 +72,7 @@ pub fn row_to_record(row: &TeamTurnUsageRow) -> TeamTurnUsageRecord {
 #[derive(Default)]
 struct AggregateAcc {
     turns: u64,
+    known_tokens: u64,
     unknown_usage_turns: u64,
     input_tokens: u64,
     output_tokens: u64,
@@ -55,30 +92,21 @@ impl AggregateAcc {
         self.turns = self.turns.saturating_add(1);
         *self.wakes_by_source.entry(rec.work_source.clone()).or_insert(0) += 1;
 
-        let any_tokens = rec.input_tokens.is_some()
-            || rec.output_tokens.is_some()
-            || rec.cache_read_tokens.is_some()
-            || rec.cache_write_tokens.is_some()
-            || rec.thought_tokens.is_some()
-            || rec.context_size.is_some();
-        if !any_tokens {
+        if let Some(total) = rec.attempt_tokens {
+            self.known_tokens = self.known_tokens.saturating_add(total);
+            self.input_tokens = self.input_tokens.saturating_add(rec.input_tokens.unwrap_or_default());
+            self.output_tokens = self.output_tokens.saturating_add(rec.output_tokens.unwrap_or_default());
+            self.cache_read_tokens = self
+                .cache_read_tokens
+                .saturating_add(rec.cache_read_tokens.unwrap_or_default());
+            self.cache_write_tokens = self
+                .cache_write_tokens
+                .saturating_add(rec.cache_write_tokens.unwrap_or_default());
+            self.thought_tokens = self
+                .thought_tokens
+                .saturating_add(rec.thought_tokens.unwrap_or_default());
+        } else {
             self.unknown_usage_turns = self.unknown_usage_turns.saturating_add(1);
-        }
-
-        if let Some(v) = rec.input_tokens {
-            self.input_tokens = self.input_tokens.saturating_add(v);
-        }
-        if let Some(v) = rec.output_tokens {
-            self.output_tokens = self.output_tokens.saturating_add(v);
-        }
-        if let Some(v) = rec.cache_read_tokens {
-            self.cache_read_tokens = self.cache_read_tokens.saturating_add(v);
-        }
-        if let Some(v) = rec.cache_write_tokens {
-            self.cache_write_tokens = self.cache_write_tokens.saturating_add(v);
-        }
-        if let Some(v) = rec.thought_tokens {
-            self.thought_tokens = self.thought_tokens.saturating_add(v);
         }
         if let Some(ctx) = rec.context_size {
             self.context_sum = self.context_sum.saturating_add(u128::from(ctx));
@@ -99,6 +127,7 @@ impl AggregateAcc {
         };
         TeamUsageAggregate {
             turns: self.turns,
+            known_tokens: self.known_tokens,
             unknown_usage_turns: self.unknown_usage_turns,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
@@ -255,6 +284,7 @@ mod tests {
                 output_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                attempt_tokens: None,
                 thought_tokens: None,
                 context_size: None,
                 context_window: None,
@@ -277,6 +307,7 @@ mod tests {
                 output_tokens: Some(250),
                 cache_read_tokens: Some(8000),
                 cache_write_tokens: Some(500),
+                attempt_tokens: None,
                 thought_tokens: Some(50),
                 context_size: Some(9800),
                 context_window: Some(200_000),
@@ -288,6 +319,10 @@ mod tests {
 
         let summary = summarize_team_usage("t1", &agents, &rows, 50);
         assert_eq!(summary.totals.turns, 2);
+        assert_eq!(
+            summary.totals.known_tokens, 9750,
+            "include both Claude cache buckets once"
+        );
         assert_eq!(summary.totals.unknown_usage_turns, 1);
         assert_eq!(summary.totals.input_tokens, 1000);
         assert_eq!(summary.totals.cache_read_tokens, 8000);
@@ -300,5 +335,44 @@ mod tests {
         assert_eq!(summary.by_task.len(), 1);
         assert_eq!(summary.by_task[0].task_id, "task-1");
         assert_eq!(summary.by_task[0].totals.turns, 2);
+
+        let mut codex = rows[1].clone();
+        codex.id = "u3".into();
+        codex.backend = "codex".into();
+        codex.cache_read_tokens = Some(900);
+        codex.context_size = Some(610);
+        codex.attempt_tokens = Some(1250);
+        let mut legacy = codex.clone();
+        legacy.id = "u4".into();
+        legacy.attempt_tokens = None;
+        let mut agy = legacy.clone();
+        agy.id = "u5".into();
+        agy.backend = "antigravity".into();
+        assert_eq!(attempt_tokens(&agy), None, "historical snapshot");
+        let mut verified = agy.clone();
+        verified.attempt_tokens = Some(1250);
+        assert_eq!(attempt_tokens(&verified), Some(1250));
+        verified.attempt_tokens = Some(2150);
+        assert_eq!(
+            attempt_tokens(&verified),
+            None,
+            "cache does not balance the provider total"
+        );
+        let mut mixed = rows.clone();
+        mixed.splice(0..0, [codex.clone(), legacy, agy]);
+        let summary = summarize_team_usage("t1", &agents, &mixed, 1);
+        assert_eq!(summary.totals.known_tokens, 11000);
+        assert_eq!(summary.totals.unknown_usage_turns, 3);
+        assert_eq!(summary.totals.input_tokens, 2000);
+        assert_eq!(summary.totals.cache_read_tokens, 8900);
+        assert_eq!(summary.by_member[0].totals.known_tokens, 11000);
+        assert_eq!(summary.by_member[0].latest_context_size, Some(610));
+        assert_eq!(summary.by_task[0].totals.known_tokens, 11000);
+        assert_eq!(summary.recent_turns[0].attempt_tokens, Some(1250));
+        codex.attempt_tokens = Some(2150);
+        assert_eq!(attempt_tokens(&codex), None, "double-counted cache");
+        codex.attempt_tokens = Some(1250);
+        codex.cache_read_tokens = Some(-1);
+        assert_eq!(attempt_tokens(&codex), None, "corrupt counter");
     }
 }

@@ -12,6 +12,9 @@ use aionui_realtime::EventBroadcaster;
 use serde_json::json;
 use std::sync::Mutex;
 
+#[path = "conversation_crud/assistant_identity.rs"]
+mod assistant_identity;
+
 // ── Test infrastructure ────────────────────────────────────────────
 
 struct TestBroadcaster {

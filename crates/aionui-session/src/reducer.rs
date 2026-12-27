@@ -184,7 +184,7 @@ pub fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<Tra
         }
 
         // thinking/reasoning is NOT substantive (C5/I5): no state change.
-        SessionEvent::ThoughtDelta { .. } => (state.clone(), Vec::new()),
+        SessionEvent::Preview { .. } | SessionEvent::ThoughtDelta { .. } => (state.clone(), Vec::new()),
 
         // tool_use alone is not yet substantive; the COMPLETED tool (ToolResult)
         // is. So ToolCall does not set the accumulator.

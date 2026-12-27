@@ -61,6 +61,10 @@ impl TeamConversationAdapters {
 
 #[async_trait]
 impl AgentTurnExecutionPort for TeamConversationAdapters {
+    fn prompt_context_revision(&self, conversation_id: &str) -> Option<u64> {
+        self.task_manager.get_task(conversation_id)?.prompt_context_revision()
+    }
+
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
         let team_started = request.on_started.clone();
         let team_run_id = request.team_run_id.clone();
@@ -93,13 +97,13 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         });
 
         let conversation_id = request.conversation_id.clone();
-        let before_usage = self
-            .conversation_service
-            .get_usage(&request.user_id, &conversation_id)
-            .await
-            .ok()
-            .flatten();
-        let outcome = loop {
+        let (outcome, before_usage) = loop {
+            // Re-read after waiting for a busy conversation. Otherwise the
+            // previous attempt's receipt can be attributed to this retry.
+            let before_usage = self
+                .conversation_service
+                .get_usage(&request.user_id, &conversation_id)
+                .await;
             match self
                 .conversation_service
                 .run_agent_turn(ConversationAgentTurnRequest {
@@ -115,7 +119,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 })
                 .await
             {
-                Ok(outcome) => break outcome,
+                Ok(outcome) => break (outcome, before_usage),
                 Err(error) if is_retryable_conversation_busy(&error) => {
                     info!(
                         conversation_id = %conversation_id,
@@ -138,6 +142,10 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
             }
         };
 
+        // A failed read cannot establish a baseline. Do not count a stale
+        // receipt as fresh merely because the first read returned an error.
+        let baseline_known = before_usage.is_ok();
+        let before_usage = before_usage.ok().flatten();
         let mut after_usage = self
             .conversation_service
             .get_usage(&request.user_id, &conversation_id)
@@ -147,7 +155,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         // Claude direct CLI emits its `UsageDelta` a few ms AFTER `TurnResult`
         // (`Finish`). Wait briefly when the turn completed so the fresh turn's
         // usage snapshot lands before we record per-turn metrics.
-        if outcome.status == ConversationAgentTurnStatus::Completed && after_usage == before_usage {
+        if baseline_known && outcome.status == ConversationAgentTurnStatus::Completed && after_usage == before_usage {
             for _ in 0..6 {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 let latest = self
@@ -162,7 +170,11 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 }
             }
         }
-        let usage = extract_turn_usage(before_usage.as_ref(), after_usage.as_ref());
+        let usage = if baseline_known {
+            extract_turn_usage(before_usage.as_ref(), after_usage.as_ref())
+        } else {
+            None
+        };
 
         Ok(AgentTurnOutcome {
             conversation_id: outcome.conversation_id,
@@ -452,6 +464,23 @@ impl TeamProjectionMessageStore for TeamConversationAdapters {
         Ok(self
             .conversation_repo
             .get_message_by_msg_id(
+                &self.require_owner_user_id(conversation_id).await?,
+                conversation_id,
+                msg_id,
+                msg_type,
+            )
+            .await?)
+    }
+
+    async fn find_projected_message_key(
+        &self,
+        conversation_id: &str,
+        msg_id: &str,
+        msg_type: &str,
+    ) -> Result<Option<String>, TeamError> {
+        Ok(self
+            .conversation_repo
+            .find_message_key(
                 &self.require_owner_user_id(conversation_id).await?,
                 conversation_id,
                 msg_id,
@@ -823,7 +852,12 @@ fn extract_turn_usage(before: Option<&serde_json::Value>, after: Option<&serde_j
     if before == Some(after) {
         return None;
     }
-    let meta = after.get("_meta");
+    let attempt = after.get("_attempt");
+    if attempt.is_some() && after.get("usage_revision") == before.and_then(|b| b.get("usage_revision")) {
+        // A settings/window change without a fresh report cannot account for work.
+        return None;
+    }
+    let meta = attempt.or_else(|| after.get("_meta"));
     let read_u64 = |key: &str| {
         meta.and_then(|m| m.get(key))
             .or_else(|| after.get(key))
@@ -846,6 +880,9 @@ fn extract_turn_usage(before: Option<&serde_json::Value>, after: Option<&serde_j
     };
 
     let usage = AgentTurnUsage {
+        attempt_tokens: attempt
+            .and_then(|a| a.get("total_tokens"))
+            .and_then(serde_json::Value::as_u64),
         input_tokens: read_u64("input_tokens"),
         output_tokens: read_u64("output_tokens"),
         cache_read_tokens: read_u64("cached_read_tokens"),
@@ -939,6 +976,28 @@ mod tests {
                 conversation_id: ref id
             } if id == "conv-1"
         ));
+    }
+
+    #[test]
+    fn extract_turn_usage_keeps_verified_work_separate_from_occupancy() {
+        let before = serde_json::json!({
+            "used": 110, "usage_revision": 1,
+            "_meta": {"input_tokens": 100, "output_tokens": 10, "cached_read_tokens": 70},
+            "_attempt": {"input_tokens": 200, "output_tokens": 20, "cached_read_tokens": 140, "total_tokens": 220}
+        });
+        let mut after = before.clone();
+        after["size"] = serde_json::json!(200000);
+        assert_eq!(extract_turn_usage(Some(&before), Some(&after)), None);
+        after["usage_revision"] = serde_json::json!(2);
+        let current = extract_turn_usage(Some(&before), Some(&after)).unwrap();
+        assert_eq!(current.attempt_tokens, Some(220));
+        assert_eq!(current.context_size, Some(110));
+        assert_eq!(current.cache_read_tokens, Some(140));
+        let unknown = serde_json::json!({"used": 130, "usage_revision": 2});
+        assert_eq!(
+            extract_turn_usage(Some(&after), Some(&unknown)).unwrap().attempt_tokens,
+            None
+        );
     }
 
     #[test]

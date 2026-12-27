@@ -34,7 +34,8 @@ use aionui_common::{
     now_ms, validate_workspace_path_availability,
 };
 use aionui_db::models::{
-    AssistantDefinitionRow, ConversationAssistantSnapshotRow, ConversationRow, McpServerRow, MessageRow,
+    AssistantDefinitionIdentityRow, AssistantDefinitionRow, AssistantSnapshotIdentityRow, ConversationRow,
+    McpServerRow, MessageRow,
 };
 use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
@@ -969,29 +970,84 @@ impl ConversationService {
             .get_assistant_snapshot(user_id, &response.id)
             .await?
         {
-            response.assistant = Some(self.assistant_identity_from_snapshot(user_id, &snapshot).await?);
+            let backend = self
+                .resolve_assistant_agent_binding(user_id, &snapshot.agent_id)
+                .await?
+                .map(|binding| binding.runtime_backend)
+                .unwrap_or_else(|| snapshot.agent_id.clone());
+            let definition = self
+                .current_assistant_definition(user_id, &snapshot.assistant_id)
+                .await?
+                .map(AssistantDefinitionIdentityRow::from);
+            response.assistant = Some(Self::assistant_identity(&snapshot.into(), backend, definition.as_ref()));
         }
 
         Ok(())
     }
 
-    async fn assistant_identity_from_snapshot(
+    /// Resolve identities once per request, after skipping invalid legacy
+    /// rows. Never share agent or definition state between users or pages.
+    async fn attach_assistant_identities(
         &self,
         user_id: &str,
-        snapshot: &ConversationAssistantSnapshotRow,
-    ) -> Result<aionui_api_types::ConversationAssistantIdentityResponse, ConversationError> {
-        let runtime_backend = self
-            .resolve_assistant_agent_binding(user_id, &snapshot.agent_id)
-            .await?
-            .map(|binding| binding.runtime_backend)
-            .unwrap_or_else(|| snapshot.agent_id.clone());
-        let current_definition = self
-            .current_assistant_definition(user_id, &snapshot.assistant_id)
+        items: &mut [ConversationResponse],
+    ) -> Result<(), ConversationError> {
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|item| item.assistant.is_none())
+            .map(|item| item.id.as_str())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let snapshots = self
+            .conversation_repo
+            .assistant_snapshot_identities(user_id, &ids)
             .await?;
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+
+        // Keep the normal safe decoder and its cache repair path.
+        let agents = self
+            .agent_metadata_repo
+            .list_all_for_user(user_id)
+            .await
+            .map_err(|e| ConversationError::internal(format!("agent_metadata lookup failed: {e}")))?;
+        let definitions = if let Some(repo) = self.assistant_definition_repo() {
+            let ids: HashSet<_> = snapshots.iter().map(|s| s.assistant_id.as_str()).collect();
+            repo.assistant_definition_identities(user_id, &ids.into_iter().collect::<Vec<_>>())
+                .await
+                .map_err(|e| ConversationError::internal(format!("assistant definition lookup failed: {e}")))?
+        } else {
+            Vec::new()
+        };
+        let definitions: HashMap<_, _> = definitions.iter().map(|d| (d.assistant_id.as_str(), d)).collect();
+        let snapshots: HashMap<_, _> = snapshots.iter().map(|s| (s.conversation_id.as_str(), s)).collect();
+        let mut backends = HashMap::new();
+        for item in items.iter_mut().filter(|item| item.assistant.is_none()) {
+            if let Some(snapshot) = snapshots.get(item.id.as_str()) {
+                let backend = backends.entry(snapshot.agent_id.as_str()).or_insert_with(|| {
+                    resolve_agent_binding_from_rows(&agents, &snapshot.agent_id)
+                        .map(|binding| binding.runtime_backend)
+                        .unwrap_or_else(|| snapshot.agent_id.clone())
+                });
+                let definition = definitions.get(snapshot.assistant_id.as_str()).copied();
+                item.assistant = Some(Self::assistant_identity(snapshot, backend.clone(), definition));
+            }
+        }
+        Ok(())
+    }
+
+    fn assistant_identity(
+        snapshot: &AssistantSnapshotIdentityRow,
+        runtime_backend: String,
+        current_definition: Option<&AssistantDefinitionIdentityRow>,
+    ) -> aionui_api_types::ConversationAssistantIdentityResponse {
         let (source, name, avatar) = match current_definition {
             Some(definition) => (
-                definition.source,
-                definition.name,
+                definition.source.clone(),
+                definition.name.clone(),
                 assistant_avatar_response_value_with_version(
                     definition.avatar_type.as_str(),
                     definition.avatar_value.as_deref(),
@@ -1007,13 +1063,13 @@ impl ConversationService {
             ),
         };
 
-        Ok(aionui_api_types::ConversationAssistantIdentityResponse {
+        aionui_api_types::ConversationAssistantIdentityResponse {
             id: snapshot.assistant_id.clone(),
             source,
             name,
             avatar,
             backend: runtime_backend,
-        })
+        }
     }
 
     async fn current_assistant_definition(
@@ -2245,10 +2301,7 @@ impl ConversationService {
             };
             self.backfill_extra_inplace(user_id, &row_id, &mut extra).await;
             match row_to_response_with_extra(row, extra, &self.workspace_root) {
-                Ok(mut resp) => {
-                    self.attach_assistant_identity(user_id, &mut resp).await?;
-                    items.push(resp);
-                }
+                Ok(resp) => items.push(resp),
                 Err(err) => warn!(
                     conversation_id = %row_id,
                     error = %ErrorChain(&err),
@@ -2257,6 +2310,7 @@ impl ConversationService {
             }
         }
 
+        self.attach_assistant_identities(user_id, &mut items).await?;
         Ok(PaginatedResult {
             items,
             total: result.total,
@@ -3647,11 +3701,8 @@ pub(crate) async fn apply_message_receipt(
     only_if_queued: bool,
 ) {
     if only_if_queued {
-        match repo
-            .get_message_by_msg_id(user_id, conversation_id, msg_id, "text")
-            .await
-        {
-            Ok(Some(row)) if row.status.as_deref() == Some(MIDTURN_STATUS_QUEUED) => {}
+        match repo.text_receipt_status(user_id, conversation_id, msg_id).await {
+            Ok(Some(status)) if status == MIDTURN_STATUS_QUEUED => {}
             Ok(_) => return,
             Err(e) => {
                 warn!(msg_id = %msg_id, error = %ErrorChain(&e), "message receipt lookup failed");
@@ -4425,6 +4476,9 @@ impl ConversationService {
             });
         };
 
+        // Registration can precede the first prompt by a mode change,
+        // attachment reads or engine setup. Protect that interval too.
+        agent.as_task().remember_stop(turn_id);
         self.runtime_state.mark_cancelling(conversation_id);
         if let Err(e) = agent.cancel().await {
             self.runtime_state.clear_cancelling(conversation_id);

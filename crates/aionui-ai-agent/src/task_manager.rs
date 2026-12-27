@@ -171,7 +171,24 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         conversation_id: &str,
         mut options: BuildTaskOptions,
     ) -> Result<AgentInstance, AgentError> {
-        if let Some(existing) = self.initialised_managed_task(conversation_id)
+        // Active ACP turns evict the task on a terminal error. A background
+        // failure can occur without an active relay. Replace that dead pump
+        // only on a subsequent build request, preserving the resume anchor.
+        let existing = self.initialised_managed_task(conversation_id);
+        if let Some(existing) = &existing
+            && matches!(&existing.agent, AgentInstance::Session(task) if task.delivery_failed())
+        {
+            self.tasks.remove_if(conversation_id, |_, slot| {
+                let failed = slot
+                    .get()
+                    .is_some_and(|m| matches!(&m.agent, AgentInstance::Session(task) if task.delivery_failed()));
+                if failed {
+                    self.invalidate_runtime_tokens(conversation_id);
+                }
+                failed
+            });
+            self.refresh_runtime_token_for_new_task(&mut options);
+        } else if let Some(existing) = existing
             && !existing.runtime_capabilities.satisfies(&options.runtime_capabilities)
         {
             info!(
@@ -628,6 +645,84 @@ mod tests {
         ids.sort();
 
         assert_eq!(ids, vec!["conv-1".to_owned(), "conv-2".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn delivery_failure_is_non_retryable_and_next_build_keeps_resume_anchor() {
+        use crate::session_agent::SessionAgentTask;
+        use aionui_session::{BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope};
+        use futures_util::stream::{self, BoxStream};
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailedBackend(Arc<AtomicUsize>);
+        #[async_trait]
+        impl SessionBackend for FailedBackend {
+            async fn dispatch(&self, _: Command) -> Result<CommandReceipt, BackendError> {
+                panic!("delivery failure must not replay");
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                panic!("pump must subscribe to the persistence stream");
+            }
+            fn persistence_events(&self) -> BoxStream<'static, Result<SessionEnvelope, BackendError>> {
+                Box::pin(stream::once(async { Err(BackendError::Transport("overflow".into())) }))
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            async fn terminate(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let closed = Arc::new(AtomicUsize::new(0));
+        let old = SessionAgentTask::new(
+            AgentType::Acp,
+            "c".into(),
+            "user-1".into(),
+            "/w".into(),
+            Arc::new(FailedBackend(closed.clone())),
+            None,
+        );
+        let mut events = old.subscribe();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mgr = WorkerTaskManagerImpl::new(Arc::new(move |options| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let AgentSessionKind::Acp(ctx) = options.context.kind else {
+                panic!("ACP expected")
+            };
+            assert_eq!(ctx.session_id.as_deref(), Some("resume"));
+            async { Ok(AgentInstance::Mock(Arc::new(MockAgent::new("c", None)))) }.boxed()
+        }));
+        let slot = Arc::new(OnceCell::new());
+        assert!(slot.set(managed_instance(AgentInstance::Session(old.clone()))).is_ok());
+        mgr.tasks.insert("c".into(), slot);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let AgentStreamEvent::Error(error) = event else {
+            panic!("explicit error expected")
+        };
+        assert_eq!(error.retryable, Some(false));
+        assert!(events.try_recv().is_err());
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(old.delivery_failed());
+        assert!(old.get_confirmations().is_empty());
+        let options = || {
+            let mut opts = make_options("c");
+            let AgentSessionKind::Acp(ctx) = &mut opts.context.kind else {
+                unreachable!()
+            };
+            ctx.session_id = Some("resume".into());
+            opts
+        };
+        let (a, b) = tokio::join!(
+            mgr.get_or_build_task("c", options()),
+            mgr.get_or_build_task("c", options())
+        );
+        assert!(same_mock(&a.unwrap(), &b.unwrap()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+mod activity;
 mod orchestration;
 mod tool_activity;
 pub(crate) mod worker_time;
@@ -153,8 +154,8 @@ pub struct TeamSession {
     /// `TeamSession`, even for the same team id.
     member_runtimes: Arc<MemberRuntimeRegistry>,
     prompt_dump: TeamPromptDumpConfig,
-    /// Per-slot last rendered task-board snapshot used to compute wake diffs (Phase 1.5).
-    last_wake_board_snapshots: DashMap<String, WakeTaskBoardSnapshot>,
+    /// A rejected, interrupted or superseded wake cannot seed a board diff.
+    last_wake_board_snapshots: DashMap<String, WakeBoardState>,
     /// Named exclusive locks for shared build/test/DB resources (Phase 3.4).
     resource_locks: Arc<TeamResourceLocks>,
     pub(crate) orchestration: Orchestration,
@@ -180,6 +181,12 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+}
+
+struct WakeBoardState {
+    pending: Option<String>,
+    conversation: String,
+    snapshot: WakeTaskBoardSnapshot,
 }
 
 impl TeamSession {
@@ -520,6 +527,7 @@ impl TeamSession {
                     // `build_wake_payload`'s `## New Messages` wrapping AND the
                     // role-prompt prefix, and do NOT consume `needs_role_prompt` —
                     // it belongs to the next real wake turn (AC2).
+                    self.clear_wake_board_snapshot(slot_id);
                     let command = claimed_unread
                         .first()
                         .map(|message| message.content.clone())
@@ -529,12 +537,10 @@ impl TeamSession {
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
                     let eff_settings = self.scheduler.efficiency_settings();
                     let wake_diff_enabled = eff_settings.wake_diff_enabled;
-                    let prev_snapshot = if needs_role_prompt {
-                        self.last_wake_board_snapshots.remove(slot_id);
-                        None
-                    } else {
-                        self.last_wake_board_snapshots.get(slot_id).map(|entry| entry.clone())
-                    };
+                    // Move the previous board out instead of cloning all task rows.
+                    // On a failed send the pending board is discarded by the next wake.
+                    let prev_snapshot =
+                        self.take_acknowledged_board(slot_id, &agent.conversation_id, needs_role_prompt);
                     let mut handoff_state_md = self.take_pending_handoff_state(slot_id);
                     if agent.role == TeammateRole::Lead && handoff_state_md.is_none() && prev_snapshot.is_none() {
                         handoff_state_md = self.resume_summary(&tasks).await;
@@ -575,9 +581,20 @@ impl TeamSession {
                         wake_diff_enabled,
                         &extras,
                     );
-                    self.last_wake_board_snapshots.insert(slot_id.to_owned(), next_snapshot);
+                    self.last_wake_board_snapshots.insert(
+                        slot_id.to_owned(),
+                        WakeBoardState {
+                            pending: Some(batch.batch_id.clone()),
+                            conversation: agent.conversation_id.clone(),
+                            snapshot: next_snapshot,
+                        },
+                    );
                     if agent.role == TeammateRole::Lead {
-                        wake_body.push_str(&self.lead_briefing(&tasks, needs_role_prompt).await);
+                        wake_body.push_str(
+                            &self
+                                .lead_briefing(&agent, &batch.batch_id, &tasks, needs_role_prompt)
+                                .await,
+                        );
                     }
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
@@ -2704,7 +2721,26 @@ impl TeamSession {
             .has_queued_or_active_teammate_work(lead_slot_id.as_deref())
     }
 
+    fn take_acknowledged_board(&self, slot_id: &str, conversation: &str, cold: bool) -> Option<WakeTaskBoardSnapshot> {
+        let (_, state) = self.last_wake_board_snapshots.remove(slot_id)?;
+        (!cold && state.pending.is_none() && state.conversation == conversation).then_some(state.snapshot)
+    }
+
+    pub(crate) fn acknowledge_board(&self, slot_id: &str, batch: &str, conversation: &str) {
+        if let Some(mut state) = self.last_wake_board_snapshots.get_mut(slot_id)
+            && state.conversation == conversation
+            && state.pending.as_deref() == Some(batch)
+        {
+            state.pending = None;
+        }
+    }
+
     pub(crate) fn clear_wake_board_snapshot(&self, slot_id: &str) {
+        self.orchestration
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear(slot_id);
         self.last_wake_board_snapshots.remove(slot_id);
     }
 
@@ -2741,6 +2777,7 @@ impl TeamSession {
             status: status.to_owned(),
             input_tokens: usage.and_then(|u| u.input_tokens).and_then(|v| i64::try_from(v).ok()),
             output_tokens: usage.and_then(|u| u.output_tokens).and_then(|v| i64::try_from(v).ok()),
+            attempt_tokens: usage.and_then(|u| u.attempt_tokens).and_then(|v| i64::try_from(v).ok()),
             cache_read_tokens: usage
                 .and_then(|u| u.cache_read_tokens)
                 .and_then(|v| i64::try_from(v).ok()),
@@ -2754,6 +2791,16 @@ impl TeamSession {
             started_at,
             finished_at,
         };
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let tokens = crate::usage::attempt_tokens(&row);
+            let fresh_input = tokens.and_then(|_| match backend {
+                "codex" => row.input_tokens?.checked_sub(row.cache_read_tokens?),
+                "claude" => row.input_tokens,
+                _ => None,
+            });
+            tracing::debug!(task_id=?row.task_id, backend, status, duration_ms=finished_at.saturating_sub(started_at),
+                ?tokens, ?fresh_input, reported_cost_usd=?row.cost_usd, "team attempt usage");
+        }
         if let Err(error) = self.repo.insert_turn_usage(&self.user_id, &row).await {
             warn!(
                 team_id = %self.team.id,
@@ -3790,6 +3837,7 @@ mod tests {
                 output_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                attempt_tokens: None,
                 thought_tokens: None,
                 context_size: None,
                 context_window: None,
@@ -3922,6 +3970,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn board_baseline_requires_matching_completed_batch_and_conversation() {
+        let (session, _) = quota_fixture(make_team(), &[]).await;
+        let stage = || {
+            session.last_wake_board_snapshots.insert(
+                "slot".into(),
+                WakeBoardState {
+                    pending: Some("new".into()),
+                    conversation: "chat".into(),
+                    snapshot: Default::default(),
+                },
+            );
+        };
+        stage();
+        session.acknowledge_board("slot", "stale", "chat");
+        assert!(session.take_acknowledged_board("slot", "chat", false).is_none());
+        stage();
+        session.acknowledge_board("slot", "new", "other");
+        assert!(session.take_acknowledged_board("slot", "chat", false).is_none());
+        for (conversation, cold, expected) in [("chat", false, true), ("other", false, false), ("chat", true, false)] {
+            stage();
+            session.acknowledge_board("slot", "new", "chat");
+            assert_eq!(
+                session.take_acknowledged_board("slot", conversation, cold).is_some(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn live_progress_groups_events_and_protects_manual_work_and_running_checks() {
         let (session, repo) = quota_fixture(make_team(), &[]).await;
         let task = session
@@ -3934,8 +4011,46 @@ mod tests {
         let tasks = session.scheduler().list_tasks().await.unwrap();
         let state = session.live_state(&tasks).await;
         assert_eq!(state["worker-1"]["assigned"][0], task.id);
-        assert!(session.lead_briefing(&tasks, true).await.contains("worker-1"));
-        assert!(!session.lead_briefing(&tasks, false).await.contains("worker-1"));
+        let lead = session
+            .scheduler
+            .get_agent(&session.scheduler.find_lead_slot_id().await.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            session
+                .lead_briefing(&lead, "1", &tasks, true)
+                .await
+                .contains("worker-1")
+        );
+        // No delivery acknowledgement. A retry must carry complete data.
+        assert!(
+            session
+                .lead_briefing(&lead, "2", &tasks, false)
+                .await
+                .contains("worker-1")
+        );
+        session.acknowledge_activity("1", &lead.conversation_id);
+        assert!(
+            session
+                .lead_briefing(&lead, "3", &tasks, false)
+                .await
+                .contains("worker-1")
+        );
+        session.acknowledge_activity("3", &lead.conversation_id);
+        assert!(
+            !session
+                .lead_briefing(&lead, "4", &tasks, false)
+                .await
+                .contains("worker-1")
+        );
+        session.clear_wake_board_snapshot(&lead.slot_id);
+        session.acknowledge_activity("4", &lead.conversation_id);
+        assert!(
+            session
+                .lead_briefing(&lead, "5", &tasks, false)
+                .await
+                .contains("worker-1")
+        );
         session.orchestration.register_check(
             "test".into(),
             "worker-1",

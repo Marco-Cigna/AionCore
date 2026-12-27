@@ -1467,6 +1467,10 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
         self.runtime.last_activity_at()
     }
 
+    fn remember_stop(&self, turn_id: &str) {
+        self.runtime.dispatch_cancel.remember(turn_id);
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.subscribe()
     }

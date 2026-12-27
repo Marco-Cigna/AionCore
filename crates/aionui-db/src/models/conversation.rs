@@ -66,6 +66,26 @@ pub struct ConversationAssistantSnapshotRow {
     pub updated_at: TimestampMs,
 }
 
+/// The list view does not need the per-conversation rule, skills or MCP payloads.
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct AssistantSnapshotIdentityRow {
+    pub conversation_id: String,
+    pub assistant_id: String,
+    pub assistant_source: String,
+    pub agent_id: String,
+}
+
+impl From<ConversationAssistantSnapshotRow> for AssistantSnapshotIdentityRow {
+    fn from(row: ConversationAssistantSnapshotRow) -> Self {
+        Self {
+            conversation_id: row.conversation_id,
+            assistant_id: row.assistant_id,
+            assistant_source: row.assistant_source,
+            agent_id: row.agent_id,
+        }
+    }
+}
+
 /// Insert-or-update parameters for `conversation_assistant_snapshots`.
 #[derive(Debug, Clone)]
 pub struct UpsertConversationAssistantSnapshotParams<'a> {

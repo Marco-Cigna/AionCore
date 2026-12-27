@@ -92,11 +92,12 @@ async fn handle_socket(socket: WebSocket, token: Option<String>, state: WsHandle
 
     let (ws_sender, ws_receiver) = socket.split();
 
-    let send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender));
-    recv_loop(conn_id, &user_id, ws_receiver, &state).await;
-
-    // Recv loop exited — client disconnected or errored.
-    send_handle.abort();
+    // Dropping the last sender must close both socket halves even if
+    // the peer sends no further input.
+    tokio::select! {
+        () = send_loop(conn_id, rx, ws_sender) => {},
+        () = recv_loop(conn_id, &user_id, ws_receiver, &state) => {},
+    }
     state.manager.remove_client(conn_id);
     // Let stateful routers release per-connection state (e.g. fs subscriptions).
     state.router.on_disconnect(conn_id);
@@ -144,7 +145,10 @@ async fn send_loop(
                 }))
             }
         };
-        if sender.send(msg).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(crate::types::HEARTBEAT_TIMEOUT, sender.send(msg)).await,
+            Ok(Ok(()))
+        ) {
             debug!(%conn_id, "send loop: socket write failed, exiting");
             break;
         }

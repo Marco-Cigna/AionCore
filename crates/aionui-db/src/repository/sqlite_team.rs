@@ -1436,8 +1436,8 @@ impl ITeamRepository for SqliteTeamRepository {
             "INSERT INTO team_turn_usage \
              (id, team_id, slot_id, conversation_id, turn_id, task_id, work_source, backend, model, status, \
               input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thought_tokens, \
-              context_size, context_window, cost_usd, started_at, finished_at) \
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+              context_size, context_window, cost_usd, started_at, finished_at, attempt_tokens) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
              WHERE EXISTS (SELECT 1 FROM teams t WHERE t.id = ? AND t.user_id = ?)",
         )
         .bind(&row.id)
@@ -1460,6 +1460,7 @@ impl ITeamRepository for SqliteTeamRepository {
         .bind(row.cost_usd)
         .bind(row.started_at)
         .bind(row.finished_at)
+        .bind(row.attempt_tokens)
         .bind(&row.team_id)
         .bind(user_id)
         .execute(&self.pool)
@@ -1477,7 +1478,7 @@ impl ITeamRepository for SqliteTeamRepository {
             "SELECT u.id, u.team_id, u.slot_id, u.conversation_id, u.turn_id, u.task_id, u.work_source, \
                     u.backend, u.model, u.status, u.input_tokens, u.output_tokens, u.cache_read_tokens, \
                     u.cache_write_tokens, u.thought_tokens, u.context_size, u.context_window, u.cost_usd, \
-                    u.started_at, u.finished_at \
+                    u.started_at, u.finished_at, u.attempt_tokens \
              FROM team_turn_usage u \
              INNER JOIN teams t ON t.id = u.team_id \
              WHERE u.team_id = ? AND t.user_id = ?",

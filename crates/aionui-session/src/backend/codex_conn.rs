@@ -22,6 +22,7 @@
 //! `emit`) are now production-reachable via `open_session`'s live spawn (R4) and
 //! independently contract-tested via the `build_with_io` seam.
 
+use crate::backend::delivery::EventSender;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -697,7 +698,7 @@ pub struct CodexSessionBackend {
     /// reader writes auto-responses to infra reverse-RPCs (A2/A3 deadlock guard).
     /// Both go through the same async Mutex, so writes are serialized.
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     /// F-4 self-suspend controller, owning the live `{reader, io}` pair. The reader
     /// is the long-lived JSON-RPC reader: codex's app-server is PERSISTENT (stdout
     /// never EOFs), so it would block forever on `next_line()`, pinning its
@@ -868,6 +869,8 @@ enum DiscoveryKind {
 /// Per-session handshake-discovered capability lists (B-CODEX-MODEL-LIST).
 #[derive(Default, Clone)]
 struct Discovered {
+    /// Unique within the process, even when a backend is rebuilt for the same thread.
+    context_revision: Option<u64>,
     models: Vec<crate::capability::ModelInfo>,
     current_effort: Option<String>,
     current_model: Option<String>,
@@ -903,7 +906,7 @@ impl CodexWakeRecipe {
 struct CodexReaderState {
     session_id: String,
     turn_gen: Arc<AtomicU64>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     thread_binding: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
@@ -1168,7 +1171,7 @@ impl CodexSessionBackend {
         let pending_fork = Arc::new(Mutex::new(None));
         let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (event_tx, _) = broadcast::channel(1024);
+        let (event_tx, _) = EventSender::channel(1024);
 
         let (stdin, stdout) = match io.take_stdio().await {
             Some((stdin, stdout)) => (Some(stdin), Some(stdout)),
@@ -1578,7 +1581,7 @@ async fn reader_task(
     stdout: Option<aionui_process::BoxedStdout>,
     io: Arc<dyn AgentIo>,
     turn_gen: Arc<AtomicU64>,
-    event_tx: broadcast::Sender<SessionEnvelope>,
+    event_tx: EventSender,
     thread_binding: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
@@ -1597,6 +1600,15 @@ async fn reader_task(
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    // A reader may be aborted at any await (including idle suspend).
+    // Never reuse a baseline across an unbound, dead or replaced reader.
+    struct ReaderContext<'a>(&'a std::sync::Mutex<Discovered>);
+    impl Drop for ReaderContext<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).context_revision = None;
+        }
+    }
+    let _reader_context = ReaderContext(&discovered);
     let Some(stdout) = stdout else {
         emit(
             &event_tx,
@@ -1616,6 +1628,9 @@ async fn reader_task(
     // authoritative `turn/completed`; the trailing `status→idle` is then absorbed.
     // Reset on `turn/started` so the NEXT turn can terminate once.
     let mut terminated = false;
+    let mut attempt_usage = super::codex_usage::AttemptUsage::default();
+    let mut metrics = super::codex_usage::TurnMetrics::default();
+    static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
     // R8/M3: codex sends `status→idle` BEFORE `turn/completed`. We DEFER on idle
     // (set this) and let the authoritative completed produce the rich terminal. If
     // the turn somehow ends with idle but no completed (defensive), this is flushed
@@ -1639,7 +1654,11 @@ async fn reader_task(
     // The ONLY bounded read is the SYSTEM_ERROR_GRACE below, armed strictly AFTER
     // codex has already declared the thread fatally errored (status→systemError) —
     // it cannot false-kill a healthy turn.
+    let mut pressure = super::event_pressure::EventPressure::default();
     loop {
+        if !system_error_pending {
+            pressure.before_batch(&event_tx, 1).await;
+        }
         let next = match system_error_deadline {
             Some(deadline) if system_error_pending && !terminated => {
                 match tokio::time::timeout_at(deadline, lines.next_line()).await {
@@ -1648,6 +1667,7 @@ async fn reader_task(
                         // Grace expired: no rich follow-up arrived after systemError
                         // (never observed live — defensive bound). Fall back to the
                         // opaque terminal so the FSM leaves Running.
+                        metrics.finish(turn_gen.load(Ordering::SeqCst));
                         terminated = true;
                         system_error_pending = false;
                         system_error_deadline = None;
@@ -1718,6 +1738,19 @@ async fn reader_task(
                         // server notification → SessionEvent(s)
                         let cur = turn_gen.load(Ordering::SeqCst);
                         let params = frame.get("params").unwrap_or(&Value::Null);
+                        if metrics.invalidates_context(m, params, cur) {
+                            discovered.lock().unwrap_or_else(|e| e.into_inner()).context_revision =
+                                Some(NEXT_REVISION.fetch_add(1, Ordering::Relaxed));
+                        }
+                        if m == "item/agentMessage/delta"
+                            && attempt_usage.active(cur, params)
+                            && params
+                                .get("delta")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            metrics.text();
+                        }
                         if m == "thread/started" {
                             // bind threadId (backend transport key, kept private).
                             if let Some(tid) = params.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
@@ -1750,6 +1783,14 @@ async fn reader_task(
                             }
                         }
                         if m == "turn/started" {
+                            if attempt_usage.start(cur, params.pointer("/turn/id").and_then(Value::as_str)) {
+                                metrics.start();
+                            }
+                            discovered
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .context_revision
+                                .get_or_insert_with(|| NEXT_REVISION.fetch_add(1, Ordering::Relaxed));
                             terminated = false; // a new turn can terminate once (R8 reset)
                             idle_pending = false; // and a fresh turn has no deferred idle
                             system_error_pending = false; // nor a deferred systemError
@@ -1784,6 +1825,7 @@ async fn reader_task(
                                 &mut idle_pending,
                                 &mut system_error_pending,
                             ) {
+                                metrics.finish(cur);
                                 // Turn ended → clear the active turn id (a stale token
                                 // would make a later steer/interrupt target a dead turn).
                                 *active_turn_id.lock().await = None;
@@ -1864,6 +1906,7 @@ async fn reader_task(
                             && turn_in_flight.load(Ordering::SeqCst)
                         {
                             if !terminated {
+                                metrics.finish(turn_gen.load(Ordering::SeqCst));
                                 terminated = true;
                                 system_error_pending = false; // the fatal error IS the rich follow-up
                                 system_error_deadline = None;
@@ -1883,7 +1926,13 @@ async fn reader_task(
                             }
                             continue;
                         }
-                        for ev in map_notification(m, params) {
+                        for mut ev in map_notification(m, params) {
+                            if m == "thread/tokenUsage/updated" {
+                                if !attempt_usage.apply(cur, params, &mut ev) {
+                                    continue;
+                                }
+                                metrics.report();
+                            }
                             emit(&event_tx, &session_id, cur, scope_notice_to_turn(ev, cur));
                         }
                     }
@@ -1943,6 +1992,7 @@ async fn reader_task(
                                     error = %msg,
                                     "codex thread/resume rejected — clearing poisoned thread binding (dead resume anchor)"
                                 );
+                                discovered.lock().unwrap_or_else(|e| e.into_inner()).context_revision = None;
                                 *thread_binding.lock().await = None;
                                 *resume_poison.lock().await = Some(format!("codex thread/resume failed: {msg}"));
                                 continue;
@@ -1997,6 +2047,7 @@ async fn reader_task(
                                     // no turn to end; surface a Notice instead.
                                     if send.opens_turn {
                                         if !terminated {
+                                            metrics.finish(turn_gen.load(Ordering::SeqCst));
                                             terminated = true;
                                             *active_turn_id.lock().await = None;
                                             turn_in_flight.store(false, Ordering::SeqCst);
@@ -2109,6 +2160,7 @@ async fn reader_task(
                                         );
                                     }
                                     DiscoveryKind::Rewind => {
+                                        discovered.lock().unwrap_or_else(|e| e.into_inner()).context_revision = None;
                                         // G3 up-leg: thread/rollback response → Rewound
                                         // {to_turn}. to_turn = the post-rollback history-
                                         // end turn count (result.thread.turns.len(), the
@@ -2194,6 +2246,8 @@ async fn reader_task(
         }
     }
 
+    metrics.finish(turn_gen.load(Ordering::SeqCst));
+    discovered.lock().unwrap_or_else(|e| e.into_inner()).context_revision = None;
     // F-4: the reader loop ended (process exited / stdout EOF) → the turn (if any)
     // is terminal. Clear the turn-active flag so the idle timer is unblocked.
     turn_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2255,7 +2309,7 @@ async fn reader_task(
     );
 }
 
-fn emit(tx: &broadcast::Sender<SessionEnvelope>, session_id: &str, turn_gen: u64, event: SessionEvent) {
+fn emit(tx: &EventSender, session_id: &str, turn_gen: u64, event: SessionEvent) {
     let _ = tx.send(SessionEnvelope {
         session_id: session_id.to_string(),
         turn_gen,
@@ -2625,7 +2679,7 @@ async fn handle_reverse_rpc(
     frame: &Value,
     session_id: &str,
     turn_gen: &Arc<AtomicU64>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
+    event_tx: &EventSender,
     pending_auth_id: &Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: &Arc<std::sync::Mutex<HashMap<String, String>>>,
     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
@@ -3445,9 +3499,8 @@ fn item_kind_for(item_type: &str) -> crate::event::ItemKind {
     }
 }
 
-/// thread/tokenUsage/updated → UsageDelta. codex gives BOTH total (cumulative)
-/// and last (per-turn); we use `.last` directly (G6: native per-turn, no
-/// subtraction, no double-count on reconnect — measured 2026-06-10).
+/// Parse a raw usage snapshot. The reader reconciles multiple requests within
+/// the same turn in codex_usage.rs, leaving occupancy on the newest report.
 ///
 /// `.last` is also the right figure for the usage indicator's CURRENT CONTEXT
 /// OCCUPANCY, which is why it feeds `used`. Live two-turn probe (0.145.0,
@@ -3492,6 +3545,7 @@ fn map_usage(params: &Value) -> Vec<SessionEvent> {
         // (verified: TokenUsageBreakdown in the generated schema), including the
         // reasoning tokens claude only exposes per-call.
         breakdown: crate::event::UsageBreakdown {
+            attempt: None,
             cached_read_tokens: g("cachedInputTokens"),
             cached_write_tokens: g("cacheWriteInputTokens"),
             thought_tokens: g("reasoningOutputTokens"),
@@ -3502,6 +3556,75 @@ fn map_usage(params: &Value) -> Vec<SessionEvent> {
 #[cfg(test)]
 mod usage_window_tests {
     use super::*;
+
+    #[test]
+    fn multiple_requests_keep_occupancy_separate_and_reject_repeats_and_resets() {
+        let mut usage = crate::backend::codex_usage::AttemptUsage::default();
+        usage.start(1, Some("a"));
+        let receive = |usage: &mut crate::backend::codex_usage::AttemptUsage, turn, n: u64| {
+            let counts = |n: u64| {
+                serde_json::json!({
+                    "inputTokens": 100*n, "cachedInputTokens": 70*n, "outputTokens": 10*n,
+                    "totalTokens": 110*n, "reasoningOutputTokens": 3*n
+                })
+            };
+            let params = serde_json::json!({"turnId": turn, "tokenUsage": {"last": counts(1), "total":counts(n)}});
+            let mut event = map_usage(&params).pop().unwrap();
+            if !usage.apply(1, &params, &mut event) {
+                return None;
+            }
+            let SessionEvent::UsageDelta {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                breakdown,
+                ..
+            } = event
+            else {
+                panic!("expected usage");
+            };
+            assert_eq!(total_tokens, 110);
+            assert_eq!(
+                (input_tokens, output_tokens, breakdown.cached_read_tokens),
+                (100, 10, 70)
+            );
+            Some((
+                breakdown.attempt.map_or(input_tokens, |a| a.input_tokens),
+                breakdown.attempt.map_or(output_tokens, |a| a.output_tokens),
+                breakdown
+                    .attempt
+                    .map_or(breakdown.cached_read_tokens, |a| a.cached_read_tokens),
+                breakdown.attempt.map(|a| a.total_tokens),
+            ))
+        };
+        assert_eq!(receive(&mut usage, "a", 8), Some((100, 10, 70, Some(110))));
+        assert_eq!(receive(&mut usage, "a", 8), None);
+        usage.start(1, Some("a"));
+        assert_eq!(receive(&mut usage, "a", 9), Some((200, 20, 140, Some(220))));
+        let refresh = serde_json::json!({
+            "turnId":"a",
+            "tokenUsage":{
+                "last":{"inputTokens":0,"outputTokens":0,"totalTokens":80,"cachedInputTokens":0,"reasoningOutputTokens":0},
+                "total":{"inputTokens":900,"outputTokens":90,"totalTokens":990,"cachedInputTokens":630,"reasoningOutputTokens":27}
+            }
+        });
+        let mut event = map_usage(&refresh).pop().unwrap();
+        assert!(
+            !usage.apply(2, &refresh, &mut event),
+            "older receipt must not cross a generation"
+        );
+        assert!(usage.apply(1, &refresh, &mut event));
+        assert!(
+            matches!(event, SessionEvent::UsageDelta { total_tokens: 80, breakdown, .. } if breakdown.attempt.map(|a| a.total_tokens) == Some(220))
+        );
+        assert_eq!(receive(&mut usage, "a", 10), Some((300, 30, 210, Some(330))));
+        assert_eq!(receive(&mut usage, "a", 2), Some((100, 10, 70, None)));
+        assert_eq!(receive(&mut usage, "a", 3), Some((100, 10, 70, None)));
+        usage.start(1, Some("b"));
+        assert_eq!(receive(&mut usage, "a", 4), None);
+        assert_eq!(receive(&mut usage, "b", 4), Some((100, 10, 70, Some(110))));
+        assert_eq!(receive(&mut usage, "b", 6), Some((100, 10, 70, None)));
+    }
 
     /// Verbatim `tokenUsage` from a live two-turn probe (codex-cli 0.145.0,
     /// `gpt-5.6-sol`): turn 2, window 258400. `used` must stay on `last`
@@ -3916,14 +4039,49 @@ fn extract_http_status_from_message(message: &str) -> Option<u64> {
     (100..=599).contains(&code).then_some(code)
 }
 
+impl CodexSessionBackend {
+    fn binding_preface(&self) -> Option<SessionEnvelope> {
+        // Replay the current thread binding to every NEW subscriber. codex
+        // answers `thread/start` with `thread/started` in single-digit ms
+        // (local bookkeeping, no LLM call), so on a fresh open the live
+        // BackendBound routinely lands BEFORE the orchestration layer's
+        // subscription and is lost — the conversation then never persists its
+        // resume anchor (and the fork API refuses with FORK_PARENT_UNBOUND).
+        // A synthetic BackendBound is idempotent downstream (same-value
+        // set_session_id + same-value DB write), so replaying to an already-
+        // caught-up subscriber is harmless. try_lock: the binding mutex is
+        // held only for point writes/reads; on contention we just skip the
+        // preface (the caller is racing the live event, which it will get).
+        self.thread_binding
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(|tid| SessionEnvelope {
+                session_id: self.session_id.clone(),
+                turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                event: SessionEvent::BackendBound {
+                    backend_session_id: Some(tid),
+                },
+            })
+    }
+}
+
 #[async_trait::async_trait]
 impl SessionBackend for CodexSessionBackend {
+    fn prompt_context_revision(&self) -> Option<u64> {
+        self.discovered.lock().ok()?.context_revision
+    }
+
     /// Force-kill path (`UserCancelTimeout`): delegate to the suspend
     /// controller's unconditional teardown (abort reader → group-kill the codex
     /// CLI process tree), so the process dies even while an orchestrator still
     /// holds an `Arc` to this backend.
     async fn terminate(&self) {
         self.suspend.terminate().await;
+        self.pending_tool_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
@@ -4416,6 +4574,10 @@ impl SessionBackend for CodexSessionBackend {
                     .await?;
                 let tid = self.bound_thread().await?;
                 let id = self.next_rpc_id();
+                self.discovered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .context_revision = None;
                 self.pending_discovery.lock().await.insert(id, DiscoveryKind::Rewind);
                 let frame = json!({
                     "jsonrpc": "2.0", "id": id, "method": "thread/rollback",
@@ -4520,38 +4682,24 @@ impl SessionBackend for CodexSessionBackend {
         }
     }
 
+    fn persistence_events(&self) -> BoxStream<'static, Result<SessionEnvelope, BackendError>> {
+        let live = self.event_tx.persistence_events();
+        futures_util::stream::iter(self.binding_preface().map(Ok))
+            .chain(live)
+            .boxed()
+    }
+
     fn events(&self) -> BoxStream<'static, SessionEnvelope> {
         let rx = self.event_tx.subscribe();
-        // Replay the current thread binding to every NEW subscriber. codex
-        // answers `thread/start` with `thread/started` in single-digit ms
-        // (local bookkeeping, no LLM call), so on a fresh open the live
-        // BackendBound routinely lands BEFORE the orchestration layer's
-        // subscription and is lost — the conversation then never persists its
-        // resume anchor (and the fork API refuses with FORK_PARENT_UNBOUND).
-        // A synthetic BackendBound is idempotent downstream (same-value
-        // set_session_id + same-value DB write), so replaying to an already-
-        // caught-up subscriber is harmless. try_lock: the binding mutex is
-        // held only for point writes/reads; on contention we just skip the
-        // preface (the caller is racing the live event, which it will get).
-        let preface: Vec<SessionEnvelope> = self
-            .thread_binding
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .map(|tid| SessionEnvelope {
-                session_id: self.session_id.clone(),
-                turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                event: SessionEvent::BackendBound {
-                    backend_session_id: Some(tid),
-                },
-            })
-            .into_iter()
-            .collect();
+        let preface = self.binding_preface();
         let live = futures_util::stream::unfold(rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     Ok(env) => return Some((env, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "session event receiver lagged");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }

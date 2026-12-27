@@ -92,6 +92,10 @@ pub trait IAgentTask: Send + Sync {
     /// Stop the current streaming response without killing the agent.
     async fn cancel(&self) -> Result<(), AgentError>;
 
+    /// Remember a Stop that might race prompt preparation before there is
+    /// an active operation to interrupt. Generic test tasks may opt out.
+    fn remember_stop(&self, _turn_id: &str) {}
+
     /// Terminate the agent process.
     ///
     /// - `reason: Some(IdleTimeout)` — idle cleanup
@@ -392,6 +396,13 @@ impl AgentInstance {
             Self::Session(_) => false,
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(m) => m.check_approval(action, command_type),
+        }
+    }
+
+    pub fn prompt_context_revision(&self) -> Option<u64> {
+        match self {
+            Self::Session(task) => task.prompt_context_revision(),
+            _ => None,
         }
     }
 

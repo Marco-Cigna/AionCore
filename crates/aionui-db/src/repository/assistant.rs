@@ -2,9 +2,10 @@
 
 use crate::error::DbError;
 use crate::models::{
-    AssistantDefinitionRow, AssistantOverlayRow, AssistantOverrideRow, AssistantPreferenceRow, AssistantRow,
-    CreateAssistantParams, UpdateAssistantParams, UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams,
-    UpsertAssistantPreferenceParams, UpsertOverrideParams,
+    AssistantDefinitionIdentityRow, AssistantDefinitionRow, AssistantOverlayRow, AssistantOverrideRow,
+    AssistantPreferenceRow, AssistantRow, CreateAssistantParams, UpdateAssistantParams,
+    UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams,
+    UpsertOverrideParams,
 };
 
 /// CRUD access for user-authored assistant rows.
@@ -104,6 +105,20 @@ pub trait IAssistantDefinitionRepository: Send + Sync {
         user_id: &str,
         assistant_id: &str,
     ) -> Result<Option<AssistantDefinitionRow>, DbError>;
+    /// Resolve the current visible definition for each requested assistant.
+    async fn assistant_definition_identities(
+        &self,
+        user_id: &str,
+        assistant_ids: &[&str],
+    ) -> Result<Vec<AssistantDefinitionIdentityRow>, DbError> {
+        let mut rows = Vec::new();
+        for id in assistant_ids {
+            if let Some(row) = self.get_by_assistant_id_for_user(user_id, id).await? {
+                rows.push(row.into());
+            }
+        }
+        Ok(rows)
+    }
     async fn get_by_assistant_id_including_deleted(
         &self,
         assistant_id: &str,

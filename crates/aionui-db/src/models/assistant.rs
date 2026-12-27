@@ -73,6 +73,30 @@ pub struct AssistantDefinitionRow {
     pub deleted_at: Option<TimestampMs>,
 }
 
+/// Current assistant fields shown alongside conversation titles.
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct AssistantDefinitionIdentityRow {
+    pub assistant_id: String,
+    pub source: String,
+    pub name: String,
+    pub avatar_type: String,
+    pub avatar_value: Option<String>,
+    pub updated_at: TimestampMs,
+}
+
+impl From<AssistantDefinitionRow> for AssistantDefinitionIdentityRow {
+    fn from(row: AssistantDefinitionRow) -> Self {
+        Self {
+            assistant_id: row.assistant_id,
+            source: row.source,
+            name: row.name,
+            avatar_type: row.avatar_type,
+            avatar_value: row.avatar_value,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
 /// Row mapping for the `assistant_overlays` table.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AssistantOverlayRow {
