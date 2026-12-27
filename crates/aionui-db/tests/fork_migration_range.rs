@@ -72,6 +72,33 @@ async fn fork_migrations_sit_above_every_upstream_version() {
     );
 }
 
+/// sqlx checksums the raw file bytes, and shipped fork builds recorded the LF
+/// form. A CRLF checkout compiles a binary that refuses every existing profile
+/// with "migration 900001 was previously applied but has been modified".
+#[test]
+fn fork_migrations_are_checked_out_with_lf_line_endings() {
+    let mut checked = 0;
+    let mut crlf = Vec::new();
+    for entry in std::fs::read_dir("migrations").unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let version = name.split('_').next().and_then(|v| v.parse::<i64>().ok());
+        if version.is_none_or(|v| v < FORK_MIGRATION_FLOOR) {
+            continue;
+        }
+        checked += 1;
+        if std::fs::read(&path).unwrap().contains(&b'\r') {
+            crlf.push(name);
+        }
+    }
+    crlf.sort();
+    assert!(checked > 0, "no fork migrations found");
+    assert!(
+        crlf.is_empty(),
+        "fork migrations must use LF (see .gitattributes); delete and check out again: {crlf:?}"
+    );
+}
+
 #[tokio::test]
 async fn upstream_only_database_picks_up_fork_migrations() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,2 +1,6 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
+
+# Fork migrations (900001+) shipped with LF, and sqlx checksums the raw bytes.
+# Do not widen this to upstream migrations: Windows profiles recorded those as CRLF.
+crates/aionui-db/migrations/9[0-9][0-9][0-9][0-9][0-9]_*.sql text eol=lf

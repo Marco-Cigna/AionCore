@@ -39,6 +39,13 @@ any unapplied migration regardless of order, so both sets coexist after a merge 
 `crates/aionui-db/tests/fork_migration_range.rs` checks this. The next free number after
 `900006_team_attempt_tokens.sql` is `900007`.
 
+sqlx checksums each migration's raw bytes, so line endings are part of a shipped migration.
+Fork migrations are pinned to LF in `.gitattributes`. Upstream migrations are left to Git's
+platform default, because existing Windows profiles recorded them as CRLF. A build with the
+wrong endings stops at startup with "migration 900001 was previously applied but has been
+modified". Smoke-test a new build on a copy of a real profile's database: an empty profile
+has no recorded checksums, so it cannot show this.
+
 Migration 900006 adds a nullable attempt total to `team_turn_usage`. Missing totals remain
 unknown. Historical context snapshots cannot establish work across an entire turn.
 
