@@ -63,7 +63,17 @@ async fn forward_event_bus_to_websocket(
     mut event_rx: tokio::sync::broadcast::Receiver<WebSocketMessage<serde_json::Value>>,
     ws_manager: Arc<WebSocketManager>,
 ) {
+    // A ready broadcast receiver can drain more than a socket's entire
+    // queue in one poll. Give writers a chance to run during bursts without
+    // blocking other connections on a slow client.
+    const BATCH_SIZE: usize = aionui_realtime::PER_CONNECTION_BUFFER / 4;
+    let mut batch = 0;
     loop {
+        if batch >= BATCH_SIZE {
+            batch = 0;
+            tokio::task::yield_now().await;
+        }
+        batch += 1;
         let event = match event_rx.recv().await {
             Ok(event) => event,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -657,6 +667,39 @@ mod tests {
         let (_router, _runtime) = create_router_with_runtime(&services)
             .await
             .expect("router runtime should build");
+    }
+
+    #[tokio::test]
+    async fn websocket_event_bridge_gives_a_ready_writer_time_to_drain_a_burst() {
+        use aionui_realtime::PER_CONNECTION_BUFFER;
+
+        let burst = PER_CONNECTION_BUFFER * 3;
+        let bus = BroadcastEventBus::new(burst);
+        let rx = bus.subscribe();
+        let manager = Arc::new(WebSocketManager::new());
+        let (tx, mut writer) = tokio::sync::mpsc::channel(PER_CONNECTION_BUFFER);
+        manager.add_client_for_user("user-a".into(), "token".into(), tx);
+        for sequence in 0..burst {
+            bus.broadcast(WebSocketMessage::new(
+                "message.stream",
+                json!({"user_id":"user-a", "sequence":sequence}),
+            ));
+        }
+        drop(bus);
+
+        // Both ends are ready. The bridge must not consume its entire input
+        // before the smaller per-socket queue has a chance to drain.
+        let drain = async {
+            let mut seen = 0;
+            while let Some(WsOutbound::Text(text)) = writer.recv().await {
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(frame["data"]["sequence"], seen);
+                seen += 1;
+            }
+            seen
+        };
+        let ((), seen) = tokio::join!(biased; forward_event_bus_to_websocket(rx, manager), drain);
+        assert_eq!(seen, burst);
     }
 
     #[tokio::test]
