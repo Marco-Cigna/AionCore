@@ -22,6 +22,8 @@
 //! `emit`) are now production-reachable via `open_session`'s live spawn (R4) and
 //! independently contract-tested via the `build_with_io` seam.
 
+mod thread_scope;
+
 use crate::backend::delivery::EventSender;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1624,6 +1626,8 @@ async fn reader_task(
         return;
     };
 
+    let mut scope = thread_scope::ThreadScope::default();
+    let mut foreign_notifications = 0_u64;
     // R8: has the CURRENT turn already produced its single TurnResult? Set by the
     // authoritative `turn/completed`; the trailing `status→idle` is then absorbed.
     // Reset on `turn/started` so the NEXT turn can terminate once.
@@ -1738,6 +1742,19 @@ async fn reader_task(
                         // server notification → SessionEvent(s)
                         let cur = turn_gen.load(Ordering::SeqCst);
                         let params = frame.get("params").unwrap_or(&Value::Null);
+                        if !scope.accepts(m, params, &thread_binding).await {
+                            foreign_notifications += 1;
+                            continue;
+                        }
+                        if m == "turn/completed" && foreign_notifications > 0 {
+                            tracing::info!(
+                                conversation_id = %session_id,
+                                turn_gen = cur,
+                                foreign_notifications,
+                                "codex: isolated notifications from other threads"
+                            );
+                            foreign_notifications = 0;
+                        }
                         if metrics.invalidates_context(m, params, cur) {
                             discovered.lock().unwrap_or_else(|e| e.into_inner()).context_revision =
                                 Some(NEXT_REVISION.fetch_add(1, Ordering::Relaxed));
@@ -1752,9 +1769,8 @@ async fn reader_task(
                             metrics.text();
                         }
                         if m == "thread/started" {
-                            // bind threadId (backend transport key, kept private).
+                            // ThreadScope has already pinned the transport binding.
                             if let Some(tid) = params.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
-                                *thread_binding.lock().await = Some(tid.to_string());
                                 // Addendum 9: lower the binding downstream so the
                                 // conversation persists backend_session_id (the
                                 // resume/rewind anchor). This covers fresh + fork +
